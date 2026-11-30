@@ -30,7 +30,16 @@ Add to your `.env` file:
 # GitHub Webhooks
 GITHUB_WEBHOOK_SECRET=your_generated_secret_here
 GITHUB_USERNAME=your_github_username
+# Optional: override owner matching for push → Todoist (defaults shown)
+# GITHUB_OWNER_LOGINS=genesisdayrit
+# GITHUB_OWNER_EMAILS=you@example.com
+# GITHUB_PUSH_MAX_AGE_HOURS=24
+# GITHUB_PUSH_MAX_COMMITS=10
 ```
+
+`GITHUB_OWNER_LOGINS` is a comma-separated list of GitHub usernames whose commits are logged (default `genesisdayrit`; `GITHUB_USERNAME` is always included when set). `GITHUB_OWNER_EMAILS` is a comma-separated list of author emails. GitHub noreply addresses (`{login}@users.noreply.github.com` and `{id}+{login}@users.noreply.github.com`) are matched automatically. Bot authors (`dependabot[bot]`, `web-flow`, names ending in `[bot]`) are skipped.
+
+`GITHUB_PUSH_MAX_AGE_HOURS` (default `24`) drops commits older than that window relative to the push time, so a history rewrite does not replay old work. `GITHUB_PUSH_MAX_COMMITS` (default `10`) caps a burst: if more owner commits remain, the hub creates **one** Todoist task such as `index: 42 commits pushed` plus the compare URL instead of one task per commit.
 
 Restart the app after updating:
 
@@ -117,13 +126,16 @@ The activity should appear in your Obsidian Daily Action note under:
 1. You push commits to `main` or `master`
 2. GitHub sends a POST request with `X-GitHub-Event: push`
 3. The API verifies the signature and checks `ref` is `refs/heads/main` or `refs/heads/master`
-4. If you are the pusher, each non-merge commit is logged
-5. Entries are appended to today's Daily Action
+4. The handler returns 200 immediately; Todoist work runs in the background
+5. If you are the pusher, each remaining **owner** commit (see filtering below) becomes a completed Todoist task, which the Todoist webhook then batches into Daily Action / Weekly Cycle
 
 ### Filtering Logic
 
 - **PRs**: Only tracks PRs where you are the **author** (not PRs you merged that were authored by others)
 - **Commits**: Only tracks pushes to `main`/`master` where you are the **pusher**
+- **Author**: Keep a commit only when the author or committer username is in `GITHUB_OWNER_LOGINS` (default `genesisdayrit`) or the author email is in `GITHUB_OWNER_EMAILS` (including GitHub noreply forms). Bot authors are skipped.
+- **Freshness**: Skip commits older than `GITHUB_PUSH_MAX_AGE_HOURS` (default 24h) relative to the push time
+- **Burst cap**: If more than `GITHUB_PUSH_MAX_COMMITS` (default 10) owner commits remain, create one summary Todoist task instead of one per commit
 - **Merge commits**: Automatically skipped (commits starting with "Merge pull request" or "Merge branch")
 
 ### Webhook Payload Examples
@@ -154,10 +166,16 @@ The activity should appear in your Obsidian Daily Action note under:
   "pusher": {
     "name": "your_username"
   },
+  "compare": "https://github.com/user/repo/compare/aaa...bbb",
   "commits": [
     {
       "id": "abc1234567890",
       "message": "Fix bug in authentication",
+      "timestamp": "2026-11-30T18:30:00Z",
+      "author": {
+        "username": "your_username",
+        "email": "your_username@users.noreply.github.com"
+      },
       "url": "https://github.com/user/repo/commit/abc1234567890"
     }
   ],
@@ -219,10 +237,11 @@ All events from all configured repositories will be logged to your Daily Action.
 Check logs for "ignoring" messages:
 
 - **"GitHub PR by X (not target user Y), ignoring"**: PR was authored by someone else
-- **"GitHub push by X (not target user Y), ignoring"**: Push was made by someone else
+- **"GitHub push by X (not owner …), ignoring"**: Push was made by someone else
 - **"GitHub push to refs/heads/feature (not main/master), ignoring"**: Push was to a non-main branch
+- **no owner commits in the last 24h**: Commits were from other authors, bots, merges, or older than `GITHUB_PUSH_MAX_AGE_HOURS`
 
-Ensure `GITHUB_USERNAME` matches your exact GitHub username (case-sensitive).
+Ensure `GITHUB_OWNER_LOGINS` / `GITHUB_USERNAME` match your GitHub username.
 
 ### ngrok URL Changed
 
@@ -238,7 +257,7 @@ Free ngrok gives a new URL on restart. When this happens:
 
 ### Activity Not Appearing in Daily Action
 
-1. Ensure you are the PR author (for PRs) or pusher (for commits)
+1. Ensure you are the PR author (for PRs) or that the commit author/committer is in `GITHUB_OWNER_LOGINS` and the commit is newer than `GITHUB_PUSH_MAX_AGE_HOURS`
 2. Check the Daily Action file exists for today
 3. Verify Dropbox credentials are valid
 4. Check logs for Dropbox errors:

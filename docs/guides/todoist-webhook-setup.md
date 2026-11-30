@@ -99,6 +99,9 @@ TODOIST_CLIENT_SECRET=your_client_secret_here
 # Optional: Only needed if making API calls
 TODOIST_ACCESS_TOKEN=your_access_token_here
 
+# Batch completed-task writes to Daily Action / Weekly Cycle (default 45 seconds)
+# TODOIST_COMPLETED_FLUSH_SECONDS=45
+
 # For reference (the webhook URL you configured in Todoist console)
 TODOIST_WEBHOOK_URL=https://your-ngrok-url.ngrok-free.app/todoist/webhook
 ```
@@ -137,7 +140,8 @@ The completed task should appear in your Obsidian Daily Action note under:
 2. Todoist sends a POST request to `/todoist/webhook` with event data
 3. The API verifies the HMAC-SHA256 signature using your Client Secret
 4. For `item:completed` events, the task content is extracted
-5. The task is appended to today's Daily Action note in Dropbox
+5. The line is enqueued in Redis and the webhook returns 200 immediately
+6. After `TODOIST_COMPLETED_FLUSH_SECONDS` (default 45s) of a burst, one rev-safe Dropbox update writes every pending line to Daily Action and one to the Weekly Cycle note (same `[HH:MM AM/PM]` format, dedup, and section placement as before)
 
 ### Task Uncompletion
 1. You mark a completed task as incomplete (reopen it) in Todoist
