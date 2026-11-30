@@ -15,6 +15,7 @@ import pytz
 from apscheduler.events import EVENT_JOB_ERROR, EVENT_JOB_EXECUTED, EVENT_JOB_MISSED
 from apscheduler.schedulers.background import BackgroundScheduler
 from apscheduler.triggers.cron import CronTrigger
+from apscheduler.triggers.interval import IntervalTrigger
 
 from config import SYSTEM_TZ
 
@@ -234,6 +235,12 @@ def _reconcile_missed_obsidian_writes(since=None):
     return reconcile_missed_obsidian_writes(since=since)
 
 
+def _flush_todoist_completed():
+    from services.obsidian.todoist_completed_batch import flush_completed_tasks
+
+    return flush_completed_tasks()
+
+
 # Job ids that accept ``use_today`` on POST /scheduler/jobs/{id}/run.
 # Default False creates tomorrow's files (evening-before cadence).
 DAILY_CREATION_JOB_IDS = frozenset({
@@ -268,6 +275,11 @@ SPOTIFY_SCHEDULED_JOB_IDS = frozenset({
 
 # Hourly batched reconcile of deferred / missed Obsidian hub writes.
 RECONCILE_MISSED_OBSIDIAN_WRITES_JOB_ID = "reconcile_missed_obsidian_writes"
+
+# Safety-net drain of the Todoist completed-task Redis queue. The live
+# webhook also schedules a one-shot ~45s coalescing flush; this interval
+# covers a missed timer after a restart.
+FLUSH_TODOIST_COMPLETED_JOB_ID = "flush_todoist_completed"
 
 
 # ---------------------------------------------------------------------------
@@ -643,6 +655,12 @@ SCHEDULED_JOBS = [
             minute=12,
             timezone=SYSTEM_TZ,
         ),
+    },
+    {
+        "id": FLUSH_TODOIST_COMPLETED_JOB_ID,
+        "name": "Flush batched Todoist completed-task Obsidian writes",
+        "func": _flush_todoist_completed,
+        "trigger": IntervalTrigger(seconds=60),
     },
 ]
 

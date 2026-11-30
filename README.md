@@ -29,6 +29,9 @@ uv sync
 # Configure environment variables
 cp .env.example .env
 # Edit .env with your API keys and config
+# GitHub push filters: GITHUB_OWNER_LOGINS (default genesisdayrit),
+# GITHUB_OWNER_EMAILS, GITHUB_PUSH_MAX_AGE_HOURS (24), GITHUB_PUSH_MAX_COMMITS (10)
+# Todoist Obsidian batching: TODOIST_COMPLETED_FLUSH_SECONDS (45)
 
 # Run the server
 cd app && uv run uvicorn main:app --reload

@@ -20,7 +20,8 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 
 from services.obsidian.add_telegram_log import append_telegram_log
-from services.obsidian.append_completed_task import append_completed_task
+from services.obsidian.todoist_completed_batch import enqueue_completed_task
+from services.github.push import process_github_push_event
 from services.obsidian.upsert_linear_update import upsert_linear_update
 from services.obsidian.upsert_issue_touched import upsert_issue_touched
 from services.obsidian.add_manus_task import upsert_manus_task
@@ -71,7 +72,6 @@ TG_WEBHOOK_SECRET = os.getenv("TG_WEBHOOK_SECRET")
 TODOIST_CLIENT_SECRET = os.getenv("TODOIST_CLIENT_SECRET")
 LINEAR_WEBHOOK_SECRET = os.getenv("LINEAR_WEBHOOK_SECRET")
 GITHUB_WEBHOOK_SECRET = os.getenv("GITHUB_WEBHOOK_SECRET")
-GITHUB_USERNAME = os.getenv("GITHUB_USERNAME")
 LINK_SHARE_API_KEY = os.getenv("LINK_SHARE_API_KEY")
 MANUS_API_KEY = os.getenv("MANUS_API_KEY")
 READWISE_WEBHOOK_SECRET = os.getenv("READWISE_WEBHOOK_SECRET")
@@ -279,15 +279,13 @@ async def todoist_webhook(
             task_content[:100],
         )
 
-        # Write to Daily Action and Weekly Cycle
+        # Enqueue for a debounced Dropbox write (one rev-safe update per
+        # note per burst) instead of rewriting Daily Action on every item.
         try:
-            result = append_completed_task(task_content)
-            if not result["daily_action_success"]:
-                logger.error("Failed to write to Daily Action: %s", result["daily_action_error"])
-            if not result["weekly_cycle_success"]:
-                logger.error("Failed to write to Weekly Cycle: %s", result["weekly_cycle_error"])
+            queued = enqueue_completed_task(task_content)
+            logger.info("Todoist completed task %s for Obsidian write", queued)
         except Exception as e:
-            logger.error("Failed to write completed task: %s", e)
+            logger.error("Failed to enqueue completed task: %s", e)
             # Still return 200 - don't want Todoist to retry
 
     # Handle item:uncompleted events
@@ -648,6 +646,7 @@ def verify_github_signature(payload: bytes, signature: str, secret: str) -> bool
 @app.post("/github/webhook")
 async def github_webhook(
     request: Request,
+    background_tasks: BackgroundTasks,
     x_hub_signature_256: str | None = Header(None, alias="X-Hub-Signature-256"),
     x_github_event: str | None = Header(None, alias="X-GitHub-Event"),
 ):
@@ -666,8 +665,10 @@ async def github_webhook(
 
     # Parse payload
     try:
-        data = await request.json()
+        data = json.loads(payload) if payload else {}
     except Exception:
+        raise HTTPException(status_code=400, detail="Invalid JSON")
+    if not isinstance(data, dict):
         raise HTTPException(status_code=400, detail="Invalid JSON")
 
     logger.debug("GitHub webhook received: %s", data)
@@ -681,45 +682,10 @@ async def github_webhook(
             logger.info("GitHub push to %s (not main/master), ignoring", ref)
             return JSONResponse(content={"status": "ignored"})
 
-        # Filter by pusher
-        pusher = data.get("pusher", {}).get("name")
-        if GITHUB_USERNAME and pusher != GITHUB_USERNAME:
-            logger.info("GitHub push by %s (not target user %s), ignoring", pusher, GITHUB_USERNAME)
-            return JSONResponse(content={"status": "ignored"})
-
-        repo = data.get("repository", {})
-        repo_name = repo.get("name", "unknown-repo")
-        commits = data.get("commits", [])
-
-        for commit in commits:
-            # Skip merge commits
-            commit_message = commit.get("message", "(no message)")
-            if commit_message.startswith("Merge pull request") or commit_message.startswith("Merge branch"):
-                continue
-
-            commit_message_first_line = commit_message.split("\n")[0]
-            commit_sha = commit.get("id", "")[:7]  # Short SHA
-            commit_url = commit.get("url", "")
-
-            logger.info(
-                "📝 GitHub commit | %s | %s | %s",
-                repo_name,
-                commit_sha,
-                commit_message_first_line[:100],
-            )
-
-            # Create and complete task in Todoist
-            # This will trigger Todoist's webhook which writes to Obsidian
-            short_message = commit_message_first_line[:50] + "..." if len(commit_message_first_line) > 50 else commit_message_first_line
-            task_content = f"{repo_name}: {short_message}"
-            result = create_completed_todoist_task(task_content)
-            if result["success"]:
-                logger.info("Created and completed Todoist task: id=%s", result["task_id"])
-            else:
-                logger.error("Failed to create/complete Todoist task: %s", result.get("error"))
-                # Still return 200 - don't want GitHub to retry
-
-        return JSONResponse(content={"status": "ok"})
+        # Filter, cap, and Todoist calls run after 200 so GitHub is not held
+        # for one HTTP round-trip per commit.
+        background_tasks.add_task(process_github_push_event, data)
+        return JSONResponse(content={"status": "accepted"})
 
     logger.info("GitHub event: %s (ignored)", x_github_event)
     return JSONResponse(content={"status": "ignored"})

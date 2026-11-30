@@ -2,7 +2,7 @@
 
 import os
 import re
-from datetime import datetime, timedelta
+from datetime import datetime
 
 import dropbox
 import pytz
@@ -239,6 +239,155 @@ def _find_todoist_insert_position(lines: list[str], daily_review_end_line: int) 
         )
 
 
+def format_todoist_log_entry(task_content: str, logged_at: datetime) -> str:
+    """Format a Daily Action Todoist line. Keep ``%H:%M %p`` as today."""
+    return f"[{logged_at.strftime('%H:%M %p')}] {task_content}"
+
+
+def apply_todoist_entries(
+    content: str,
+    entries: list[tuple[str, str]],
+) -> tuple[str | None, str]:
+    """Insert timestamped Todoist lines into Daily Action content.
+
+    ``entries`` is ``(task_content, log_entry)`` in enqueue order. Dedup and
+    section placement match the single-task writer: append after existing
+    log lines in ``### Completed Tasks on Todoist:``, or create that section
+    with the same insert-position rules as today.
+
+    Returns ``(updated_or_none, "inserted"|"skipped")``.
+    """
+    if not entries:
+        return None, "skipped"
+
+    existing_tasks = extract_task_contents_from_section(content, TODOIST_COMPLETED_HEADER)
+    to_insert: list[str] = []
+    for task_content, log_entry in entries:
+        if is_task_duplicate(task_content, existing_tasks):
+            continue
+        existing_tasks.add(task_content.strip())
+        to_insert.append(log_entry)
+    if not to_insert:
+        return None, "skipped"
+
+    yaml_section, main_content = _parse_yaml_frontmatter(content)
+    lines = main_content.split('\n')
+
+    daily_review_end_line = _find_daily_review_end_line(main_content)
+    if daily_review_end_line is None:
+        daily_review_end_line = 0
+
+    if TODOIST_COMPLETED_HEADER in main_content:
+        section_found = False
+        insert_index = None
+
+        for i, line in enumerate(lines):
+            if line.strip() == TODOIST_COMPLETED_HEADER:
+                section_found = True
+                insert_index = i + 1
+                continue
+
+            if section_found:
+                if LOG_ENTRY_PATTERN.match(line):
+                    insert_index = i + 1
+                elif line.strip() == '':
+                    continue
+                else:
+                    break
+
+        if insert_index is not None:
+            for offset, log_entry in enumerate(to_insert):
+                lines.insert(insert_index + offset, log_entry)
+    else:
+        insert_pos = _find_todoist_insert_position(lines, daily_review_end_line)
+
+        new_lines = []
+        if insert_pos > 0 and lines[insert_pos - 1].strip() != '':
+            new_lines.append('')
+        new_lines.append(TODOIST_COMPLETED_HEADER)
+        new_lines.extend(to_insert)
+        if insert_pos < len(lines) and lines[insert_pos].strip() != '':
+            new_lines.append('')
+
+        for j, new_line in enumerate(new_lines):
+            lines.insert(insert_pos + j, new_line)
+
+    return yaml_section + '\n'.join(lines), "inserted"
+
+
+def _logged_at_for_task(
+    logged_at: datetime | None,
+    target_dt: datetime | None,
+    system_tz,
+) -> datetime:
+    if logged_at is not None:
+        return logged_at.astimezone(system_tz) if logged_at.tzinfo else system_tz.localize(logged_at)
+    if target_dt is not None:
+        return target_dt.astimezone(system_tz)
+    return datetime.now(system_tz)
+
+
+def append_todoist_completed_many(
+    tasks: list[tuple[str, datetime | None]],
+    target_dt: datetime | None = None,
+) -> None:
+    """Add completed tasks to Daily Action in one rev-safe Dropbox update.
+
+    Args:
+        tasks: ``(task_content, logged_at)`` pairs. ``logged_at`` None uses
+               ``target_dt`` or now for the ``[HH:MM AM/PM]`` stamp.
+        target_dt: Optional timezone-aware datetime for file routing.
+                   When None, uses datetime.now() (real-time webhook behavior).
+    """
+    if not tasks:
+        return
+
+    vault_path = os.getenv('DROPBOX_OBSIDIAN_VAULT_PATH')
+    if not vault_path:
+        raise EnvironmentError("DROPBOX_OBSIDIAN_VAULT_PATH not set")
+
+    dbx = _get_dropbox_client()
+    daily_folder = _find_daily_folder(dbx, vault_path)
+    daily_action_folder = _find_daily_action_folder(dbx, daily_folder)
+    file_path = _get_today_daily_action_path(daily_action_folder, target_dt)
+
+    system_tz = pytz.timezone(timezone_str)
+    entries = [
+        (
+            task_content,
+            format_todoist_log_entry(
+                task_content,
+                _logged_at_for_task(logged_at, target_dt, system_tz),
+            ),
+        )
+        for task_content, logged_at in tasks
+    ]
+
+    def apply_todoist(content: str):
+        return apply_todoist_entries(content, entries)
+
+    defer = [
+        {
+            "source": "todoist",
+            "kind": "completed",
+            "payload_ref": task_content,
+            "target": file_path,
+            "payload": {"task_content": task_content},
+        }
+        for task_content, _logged_at in tasks
+    ]
+    status, _action, _updated = update_with_retry(
+        dbx,
+        file_path,
+        apply_todoist,
+        defer=defer,
+    )
+    if status == "missing":
+        raise FileNotFoundError(f"Daily Action not found: {file_path}")
+    if status == "error":
+        raise ValueError(f"No Dropbox rev on download for {file_path}")
+
+
 def append_todoist_completed(task_content: str, target_dt: datetime | None = None) -> None:
     """Add a completed task to the Todoist section in Daily Action.
 
@@ -252,84 +401,4 @@ def append_todoist_completed(task_content: str, target_dt: datetime | None = Non
         target_dt: Optional timezone-aware datetime for file routing and timestamp.
                    When None, uses datetime.now() (real-time webhook behavior).
     """
-    vault_path = os.getenv('DROPBOX_OBSIDIAN_VAULT_PATH')
-    if not vault_path:
-        raise EnvironmentError("DROPBOX_OBSIDIAN_VAULT_PATH not set")
-
-    dbx = _get_dropbox_client()
-    daily_folder = _find_daily_folder(dbx, vault_path)
-    daily_action_folder = _find_daily_action_folder(dbx, daily_folder)
-    file_path = _get_today_daily_action_path(daily_action_folder, target_dt)
-
-    system_tz = pytz.timezone(timezone_str)
-    if target_dt is not None:
-        now = target_dt.astimezone(system_tz)
-    else:
-        now = datetime.now(system_tz)
-    timestamp = now.strftime("%H:%M %p")
-    log_entry = f"[{timestamp}] {task_content}"
-
-    def apply_todoist(content: str):
-        existing_tasks = extract_task_contents_from_section(content, TODOIST_COMPLETED_HEADER)
-        if is_task_duplicate(task_content, existing_tasks):
-            return None, "skipped"
-
-        yaml_section, main_content = _parse_yaml_frontmatter(content)
-        lines = main_content.split('\n')
-
-        daily_review_end_line = _find_daily_review_end_line(main_content)
-        if daily_review_end_line is None:
-            daily_review_end_line = 0
-
-        if TODOIST_COMPLETED_HEADER in main_content:
-            section_found = False
-            insert_index = None
-
-            for i, line in enumerate(lines):
-                if line.strip() == TODOIST_COMPLETED_HEADER:
-                    section_found = True
-                    insert_index = i + 1
-                    continue
-
-                if section_found:
-                    if LOG_ENTRY_PATTERN.match(line):
-                        insert_index = i + 1
-                    elif line.strip() == '':
-                        continue
-                    else:
-                        break
-
-            if insert_index is not None:
-                lines.insert(insert_index, log_entry)
-        else:
-            insert_pos = _find_todoist_insert_position(lines, daily_review_end_line)
-
-            new_lines = []
-            if insert_pos > 0 and lines[insert_pos - 1].strip() != '':
-                new_lines.append('')
-            new_lines.append(TODOIST_COMPLETED_HEADER)
-            new_lines.append(log_entry)
-            if insert_pos < len(lines) and lines[insert_pos].strip() != '':
-                new_lines.append('')
-
-            for j, new_line in enumerate(new_lines):
-                lines.insert(insert_pos + j, new_line)
-
-        return yaml_section + '\n'.join(lines), "inserted"
-
-    status, _action, _updated = update_with_retry(
-        dbx,
-        file_path,
-        apply_todoist,
-        defer={
-            "source": "todoist",
-            "kind": "completed",
-            "payload_ref": task_content,
-            "target": file_path,
-            "payload": {"task_content": task_content},
-        },
-    )
-    if status == "missing":
-        raise FileNotFoundError(f"Daily Action not found: {file_path}")
-    if status == "error":
-        raise ValueError(f"No Dropbox rev on download for {file_path}")
+    append_todoist_completed_many([(task_content, target_dt)], target_dt)

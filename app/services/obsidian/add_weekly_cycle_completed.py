@@ -10,6 +10,7 @@ from dotenv import load_dotenv
 
 from services.obsidian.utils.date_helpers import get_effective_date
 from services.obsidian.utils.dedup_helpers import extract_task_contents_from_section, is_task_duplicate
+from services.obsidian.utils.dropbox_rev_safe import update_with_retry
 from services.dropbox.client import get_dropbox_client as _get_dropbox_client
 
 load_dotenv()
@@ -93,17 +94,6 @@ def _find_weekly_cycle_file(dbx: dropbox.Dropbox, weekly_cycles_folder_path: str
     raise FileNotFoundError(f"Could not find weekly cycle file for date range: {date_range}")
 
 
-def _get_weekly_cycle_content(dbx: dropbox.Dropbox, file_path: str) -> str:
-    """Download and return the content of the weekly cycle file."""
-    try:
-        _, response = dbx.files_download(file_path)
-        return response.content.decode('utf-8')
-    except dropbox.exceptions.ApiError as e:
-        if isinstance(e.error, dropbox.files.DownloadError):
-            raise FileNotFoundError(f"Weekly cycle file not found: {file_path}")
-        raise
-
-
 def _get_current_day_name(tz, target_dt: datetime | None = None) -> str:
     """Get the effective day of week name.
 
@@ -121,6 +111,168 @@ def _get_current_day_name(tz, target_dt: datetime | None = None) -> str:
     return effective_now.strftime('%A')  # Returns "Wednesday", "Thursday", etc.
 
 
+def format_weekly_cycle_log_entry(task_content: str, logged_at: datetime) -> str:
+    """Format a Weekly Cycle completed-task line. Keep ``%H:%M %p`` as today."""
+    return f"[{logged_at.strftime('%H:%M %p')}] {task_content}"
+
+
+def apply_weekly_cycle_entries(
+    content: str,
+    entries: list[tuple[str, str]],
+    day_section_header: str,
+) -> tuple[str | None, str]:
+    """Insert timestamped completed-task lines into a Weekly Cycle day section.
+
+    Dedup, ``##### Completed Tasks:`` placement, and day-section bounds match
+    the single-task writer.
+
+    Returns ``(updated_or_none, "inserted"|"skipped")``.
+    """
+    if not entries:
+        return None, "skipped"
+
+    lines = content.split('\n')
+    day_section_start = None
+    day_section_end = None
+    completed_header_index = None
+
+    for i, line in enumerate(lines):
+        if line.strip() == day_section_header:
+            day_section_start = i
+            continue
+
+        if day_section_start is not None and day_section_end is None:
+            if line.strip() == COMPLETED_TASKS_HEADER:
+                completed_header_index = i
+            elif line.strip() == '---':
+                day_section_end = i
+                break
+
+    if day_section_start is None:
+        raise ValueError(f"Could not find day section '{day_section_header}' in weekly cycle file")
+
+    if day_section_end is None:
+        day_section_end = len(lines)
+
+    day_section_content = '\n'.join(lines[day_section_start:day_section_end])
+    existing_tasks = extract_task_contents_from_section(day_section_content, COMPLETED_TASKS_HEADER)
+    to_insert: list[str] = []
+    for task_content, log_entry in entries:
+        if is_task_duplicate(task_content, existing_tasks):
+            continue
+        existing_tasks.add(task_content.strip())
+        to_insert.append(log_entry)
+    if not to_insert:
+        return None, "skipped"
+
+    if completed_header_index is not None:
+        insert_index = completed_header_index + 1
+        for i in range(completed_header_index + 1, day_section_end):
+            line = lines[i]
+            if LOG_ENTRY_PATTERN.match(line):
+                insert_index = i + 1
+            elif line.strip() == '':
+                continue
+            else:
+                break
+        for offset, log_entry in enumerate(to_insert):
+            lines.insert(insert_index + offset, log_entry)
+    else:
+        last_content_index = day_section_start
+        for i in range(day_section_start + 1, day_section_end):
+            if lines[i].strip() and lines[i].strip() != '---':
+                last_content_index = i
+
+        insert_pos = last_content_index + 1
+        while insert_pos < day_section_end and lines[insert_pos].strip() == '':
+            insert_pos += 1
+
+        new_lines = ['', COMPLETED_TASKS_HEADER, *to_insert, '']
+        for j, new_line in enumerate(new_lines):
+            lines.insert(insert_pos + j, new_line)
+
+    return '\n'.join(lines), "inserted"
+
+
+def _logged_at_for_task(
+    logged_at: datetime | None,
+    target_dt: datetime | None,
+    system_tz,
+) -> datetime:
+    if logged_at is not None:
+        return logged_at.astimezone(system_tz) if logged_at.tzinfo else system_tz.localize(logged_at)
+    if target_dt is not None:
+        return target_dt.astimezone(system_tz)
+    return datetime.now(system_tz)
+
+
+def append_weekly_cycle_completed_many(
+    tasks: list[tuple[str, datetime | None]],
+    target_dt: datetime | None = None,
+) -> None:
+    """Add completed tasks to the Weekly Cycle note in one rev-safe update."""
+    if not tasks:
+        return
+
+    vault_path = os.getenv('DROPBOX_OBSIDIAN_VAULT_PATH')
+    if not vault_path:
+        raise EnvironmentError("DROPBOX_OBSIDIAN_VAULT_PATH not set")
+
+    dbx = _get_dropbox_client()
+
+    cycles_folder = _find_cycles_folder(dbx, vault_path)
+    weekly_cycles_folder = f"{cycles_folder}/_Weekly-Cycles"
+
+    try:
+        dbx.files_get_metadata(weekly_cycles_folder)
+    except dropbox.exceptions.ApiError as e:
+        if isinstance(e.error, dropbox.files.GetMetadataError):
+            raise FileNotFoundError("'_Weekly-Cycles' subfolder not found")
+        raise
+
+    system_tz = pytz.timezone(timezone_str)
+    cycle_start, cycle_end = _get_current_week_bounds(system_tz, target_dt)
+    date_range = _format_date_range(cycle_start, cycle_end)
+
+    file_path, _ = _find_weekly_cycle_file(dbx, weekly_cycles_folder, date_range)
+    day_name = _get_current_day_name(system_tz, target_dt)
+    day_section_header = f"### {day_name} -"
+    entries = [
+        (
+            task_content,
+            format_weekly_cycle_log_entry(
+                task_content,
+                _logged_at_for_task(logged_at, target_dt, system_tz),
+            ),
+        )
+        for task_content, logged_at in tasks
+    ]
+
+    def apply_weekly(content: str):
+        return apply_weekly_cycle_entries(content, entries, day_section_header)
+
+    defer = [
+        {
+            "source": "todoist",
+            "kind": "weekly_completed",
+            "payload_ref": task_content,
+            "target": file_path,
+            "payload": {"task_content": task_content},
+        }
+        for task_content, _logged_at in tasks
+    ]
+    status, _action, _updated = update_with_retry(
+        dbx,
+        file_path,
+        apply_weekly,
+        defer=defer,
+    )
+    if status == "missing":
+        raise FileNotFoundError(f"Weekly cycle file not found: {file_path}")
+    if status == "error":
+        raise ValueError(f"No Dropbox rev on download for {file_path}")
+
+
 def append_weekly_cycle_completed(task_content: str, target_dt: datetime | None = None) -> None:
     """Add a completed task to the correct day section in the Weekly Cycle note.
 
@@ -132,111 +284,4 @@ def append_weekly_cycle_completed(task_content: str, target_dt: datetime | None 
         target_dt: Optional timezone-aware datetime for cycle/day routing and timestamp.
                    When None, uses datetime.now() (real-time webhook behavior).
     """
-    vault_path = os.getenv('DROPBOX_OBSIDIAN_VAULT_PATH')
-    if not vault_path:
-        raise EnvironmentError("DROPBOX_OBSIDIAN_VAULT_PATH not set")
-
-    dbx = _get_dropbox_client()
-
-    # Find cycles folder and weekly cycles subfolder
-    cycles_folder = _find_cycles_folder(dbx, vault_path)
-    weekly_cycles_folder = f"{cycles_folder}/_Weekly-Cycles"
-
-    # Verify the _Weekly-Cycles folder exists
-    try:
-        dbx.files_get_metadata(weekly_cycles_folder)
-    except dropbox.exceptions.ApiError as e:
-        if isinstance(e.error, dropbox.files.GetMetadataError):
-            raise FileNotFoundError("'_Weekly-Cycles' subfolder not found")
-        raise
-
-    # Calculate week's bounds and find file
-    system_tz = pytz.timezone(timezone_str)
-    cycle_start, cycle_end = _get_current_week_bounds(system_tz, target_dt)
-    date_range = _format_date_range(cycle_start, cycle_end)
-
-    file_path, _ = _find_weekly_cycle_file(dbx, weekly_cycles_folder, date_range)
-    content = _get_weekly_cycle_content(dbx, file_path)
-
-    # Format the log entry with timestamp
-    if target_dt is not None:
-        now = target_dt.astimezone(system_tz)
-    else:
-        now = datetime.now(system_tz)
-    timestamp = now.strftime("%H:%M %p")
-    log_entry = f"[{timestamp}] {task_content}"
-
-    # Get day name and find the section
-    day_name = _get_current_day_name(system_tz, target_dt)
-    day_section_header = f"### {day_name} -"
-
-    lines = content.split('\n')
-    day_section_start = None
-    day_section_end = None
-    completed_header_index = None
-
-    # Find the day section boundaries and check for existing Completed Tasks header
-    for i, line in enumerate(lines):
-        if line.strip() == day_section_header:
-            day_section_start = i
-            continue
-
-        if day_section_start is not None and day_section_end is None:
-            if line.strip() == COMPLETED_TASKS_HEADER:
-                completed_header_index = i
-            elif line.strip() == '---':
-                # End of section (separator or next section header)
-                day_section_end = i
-                break
-
-    if day_section_start is None:
-        raise ValueError(f"Could not find day section '{day_section_header}' in weekly cycle file")
-
-    # If we didn't find the end, it's the last section
-    if day_section_end is None:
-        day_section_end = len(lines)
-
-    # Dedup check scoped to this day's section
-    day_section_content = '\n'.join(lines[day_section_start:day_section_end])
-    existing_tasks = extract_task_contents_from_section(day_section_content, COMPLETED_TASKS_HEADER)
-    if is_task_duplicate(task_content, existing_tasks):
-        return
-
-    if completed_header_index is not None:
-        # Completed Tasks header exists - find insert position after existing entries
-        insert_index = completed_header_index + 1
-        for i in range(completed_header_index + 1, day_section_end):
-            line = lines[i]
-            if LOG_ENTRY_PATTERN.match(line):
-                insert_index = i + 1
-            elif line.strip() == '':
-                continue
-            else:
-                break
-        lines.insert(insert_index, log_entry)
-    else:
-        # No Completed Tasks header - add it before the section end separator
-        # Find the last non-empty content line before the end
-        last_content_index = day_section_start
-        for i in range(day_section_start + 1, day_section_end):
-            if lines[i].strip() and lines[i].strip() != '---':
-                last_content_index = i
-
-        # Insert: blank line, header, entry, blank line (before ---)
-        insert_pos = last_content_index + 1
-        # Skip any trailing empty lines
-        while insert_pos < day_section_end and lines[insert_pos].strip() == '':
-            insert_pos += 1
-
-        new_lines = ['', COMPLETED_TASKS_HEADER, log_entry, '']
-        for j, new_line in enumerate(new_lines):
-            lines.insert(insert_pos + j, new_line)
-
-    updated_content = '\n'.join(lines)
-
-    # Upload updated content
-    dbx.files_upload(
-        updated_content.encode('utf-8'),
-        file_path,
-        mode=dropbox.files.WriteMode.overwrite
-    )
+    append_weekly_cycle_completed_many([(task_content, target_dt)], target_dt)

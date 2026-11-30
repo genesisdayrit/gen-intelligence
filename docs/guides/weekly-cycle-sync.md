@@ -200,8 +200,8 @@ When configured with the Todoist webhook, the flow is:
 
 1. Complete a task in Todoist
 2. Webhook sends `item:completed` event to your API
-3. API extracts task content
-4. Task is written to the Weekly Cycle note under today's section
+3. API extracts task content and enqueues it in Redis
+4. A coalesced flush (default 45s) writes pending lines to the Weekly Cycle note under today's section in one rev-safe update
 
 See [Todoist Webhook Setup](./todoist-webhook-setup.md) for webhook configuration.
 

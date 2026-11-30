@@ -21,6 +21,7 @@ from config import SYSTEM_TIMEZONE_STR
 from main import app
 from scheduler import (
     DAILY_CREATION_JOB_IDS,
+    FLUSH_TODOIST_COMPLETED_JOB_ID,
     OBSIDIAN_CRON_MIGRATION_JOB_IDS,
     RECONCILE_MISSED_OBSIDIAN_WRITES_JOB_ID,
     SCHEDULED_JOBS,
@@ -643,6 +644,17 @@ def test_list_jobs_contains_reconcile_missed_obsidian_writes(client):
     response = client.get("/scheduler/jobs")
     job_ids = [j["id"] for j in response.json()["jobs"]]
     assert RECONCILE_MISSED_OBSIDIAN_WRITES_JOB_ID in job_ids
+
+
+def test_flush_todoist_completed_job_runs_every_minute(client):
+    """Safety-net drain of the Redis completed-task queue every 60s."""
+    job = scheduler.get_job(FLUSH_TODOIST_COMPLETED_JOB_ID)
+    assert job is not None
+    trigger_str = str(job.trigger).lower()
+    assert "interval" in trigger_str
+    assert "0:01:00" in trigger_str or "00:01:00" in trigger_str
+    job_ids = [j["id"] for j in SCHEDULED_JOBS]
+    assert FLUSH_TODOIST_COMPLETED_JOB_ID in job_ids
 
 
 def test_trigger_reconcile_job_defaults_since_none(client):

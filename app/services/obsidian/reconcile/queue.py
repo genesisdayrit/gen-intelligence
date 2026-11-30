@@ -231,6 +231,11 @@ def _default_replay(item: dict[str, Any]) -> bool:
 
             remove_todoist_completed(task_content)
             return True
+        if kind == "weekly_completed":
+            from services.obsidian.add_weekly_cycle_completed import append_weekly_cycle_completed
+
+            append_weekly_cycle_completed(task_content)
+            return True
         from services.obsidian.add_todoist_completed import append_todoist_completed
 
         append_todoist_completed(task_content)
