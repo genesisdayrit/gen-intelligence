@@ -14,7 +14,11 @@ from dotenv import load_dotenv
 from services.dropbox.client import get_dropbox_client as _get_dropbox_client
 from openai import OpenAI
 
-from .add_readwise_buffet import append_wikilink_to_journal_buffet, journal_filename
+from .add_readwise_buffet import (
+    append_wikilink_to_journal_buffet,
+    journal_filename,
+    reader_knowledge_hub_note_stem,
+)
 from .utils.dropbox_rev_safe import (
     create_or_defer,
     download_text_with_rev,
@@ -24,9 +28,16 @@ from .utils.author_yaml import (
     author_frontmatter_value,
     author_yaml_field,
     is_plain_to_wikilink_author_upgrade,
+    plain_author_label,
     quote_yaml_scalar,
+    usable_author,
 )
 from .utils.date_helpers import get_effective_date
+from .utils.substack_essay import (
+    is_placeholder_substack_author,
+    join_substack_author_label,
+    should_replace_reader_author,
+)
 from .web_content_extractor import fetch_web_content
 
 load_dotenv()
@@ -141,6 +152,64 @@ def _find_knowledge_hub_path(dbx: dropbox.Dropbox, vault_path: str) -> str:
 def _sanitize_filename(title: str) -> str:
     """Replace invalid filename characters with underscores."""
     return re.sub(r'[\/:*?"<>|]', '_', title)
+
+
+def _rewrite_stem_with_authors(
+    title: str, old_author: str | None, new_label: str
+) -> str:
+    """Swap a `` by Substack`` suffix, or append authors onto a title-only stem."""
+    if old_author:
+        suffix = f" by {old_author}"
+        if title.lower().endswith(suffix.lower()):
+            base = title[: len(title) - len(suffix)].rstrip()
+            return reader_knowledge_hub_note_stem(base, new_label) or title
+    return reader_knowledge_hub_note_stem(title, new_label) or title
+
+
+def _apply_resolved_substack_authors(
+    *,
+    link_title: str,
+    author: str | None,
+    extra_frontmatter: dict | None,
+    substack_authors: object,
+) -> tuple[str, str | None, dict | None]:
+    """Use page bylines when Reader author is ``Substack`` or empty.
+
+    Rewrites the Knowledge Hub stem (filename + heading + buffet wikilink)
+    and the extra YAML author. Non-Substack extras and real Reader authors
+    are left alone. Resolution failure is a no-op.
+    """
+    names = [n for n in (substack_authors or []) if isinstance(n, str) and n.strip()]
+    if not names:
+        return link_title, author, extra_frontmatter
+
+    label = join_substack_author_label(names)
+    extra_author = extra_frontmatter.get("author") if extra_frontmatter else None
+
+    # Reader documents pass extra_frontmatter (stem is ``Title by Author``).
+    # iOS share-link does not — keep its title-only filename.
+    if extra_frontmatter is not None and should_replace_reader_author(
+        extra_author, resolved=names
+    ):
+        extras = dict(extra_frontmatter)
+        formatted = author_frontmatter_value(label)
+        if formatted:
+            extras["author"] = formatted
+        extra_plain = plain_author_label(extra_author)
+        placeholder = extra_plain if is_placeholder_substack_author(extra_plain) else None
+        rewritten = _rewrite_stem_with_authors(link_title, placeholder, label)
+        logger.info(
+            "Replaced Reader Substack author with page byline(s): %s",
+            label,
+        )
+        link_title = rewritten
+        extra_frontmatter = extras
+        author = label
+        return link_title, author, extra_frontmatter
+
+    if is_placeholder_substack_author(author) or not usable_author(author):
+        author = label
+    return link_title, author, extra_frontmatter
 
 
 def _file_exists(dbx: dropbox.Dropbox, path: str) -> bool:
@@ -507,6 +576,13 @@ def add_shared_link(
             link_title = extracted_title
         else:
             link_title = _generate_title_from_url(url)
+
+        link_title, author, extra_frontmatter = _apply_resolved_substack_authors(
+            link_title=link_title,
+            author=author,
+            extra_frontmatter=extra_frontmatter,
+            substack_authors=web_content.get("substack_authors"),
+        )
 
         # Sanitize filename. Title-only (never interpolate wikilinked author;
         # a "Title by Author" stem must stay plain text with no ``[[``).
