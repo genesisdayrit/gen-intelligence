@@ -35,10 +35,13 @@ from main import app
 from services.granola.client import NOTES_URL, iter_notes
 from services.granola.sync import (
     CURSOR_REDIS_KEY,
+    DEFAULT_DISPLAY_TIMEZONE,
     SEED_LOOKBACK_MINUTES,
     TRANSCRIPT_NOTES_HEADER,
     format_granola_block,
     format_granola_bullet,
+    format_granola_local_time,
+    granola_display_tz,
     granola_html_comment,
     insert_transcript_notes_bullet,
     note_effective_date,
@@ -119,6 +122,16 @@ DEFAULT_SUMMARY_MARKDOWN = (
     "\n"
     "- Spent **$100,000** on yoghurt"
 )
+
+# Default _note created_at 2026-09-05T20:00:00Z in test SYSTEM_TIMEZONE (America/Los_Angeles).
+DEFAULT_HEADING_TIME = "1:00 PM PDT"
+
+
+def _title_heading(title: str, url: str, time_label: str | None = DEFAULT_HEADING_TIME) -> str:
+    heading = f"#### [{title}]({url})"
+    if time_label:
+        return f"{heading} · {time_label}"
+    return heading
 
 
 def _note(
@@ -345,7 +358,7 @@ def test_note_at_2am_pt_lands_on_previous_journal_day():
     content = uploaded[0]["content"]
     assert (
         "#### [Quarterly yoghurt budget review]"
-        "(https://notes.granola.ai/d/f3e45e0f-24cc-480b-9a6c-8b1f5e3d7a2c)"
+        "(https://notes.granola.ai/d/f3e45e0f-24cc-480b-9a6c-8b1f5e3d7a2c) · 2:00 AM PDT"
     ) in content
     assert "<!-- granola:not_1d3tmYTlCICgjy -->" in content
     assert DEFAULT_SUMMARY_MARKDOWN in content
@@ -590,8 +603,11 @@ def test_transcript_notes_stops_at_music_of_the_day():
 def test_format_granola_block_locked_shape():
     note = _note(summary_markdown=DEFAULT_SUMMARY_MARKDOWN)
     expected = (
-        "#### [Quarterly yoghurt budget review]"
-        "(https://notes.granola.ai/d/f3e45e0f-24cc-480b-9a6c-8b1f5e3d7a2c)\n"
+        _title_heading(
+            "Quarterly yoghurt budget review",
+            "https://notes.granola.ai/d/f3e45e0f-24cc-480b-9a6c-8b1f5e3d7a2c",
+        )
+        + "\n"
         "<!-- granola:not_1d3tmYTlCICgjy -->\n"
         "\n"
         f"{DEFAULT_SUMMARY_MARKDOWN}"
@@ -599,6 +615,89 @@ def test_format_granola_block_locked_shape():
     assert format_granola_block(note) == expected
     assert format_granola_bullet(note) == expected
     assert granola_html_comment("not_1d3tmYTlCICgjy") == "<!-- granola:not_1d3tmYTlCICgjy -->"
+
+
+def test_format_granola_local_time_prefers_meeting_start():
+    note = _note(
+        created_at="2026-09-05T20:00:00Z",
+        calendar_event={"scheduled_start_time": "2026-09-05T16:30:00Z"},
+        summary_markdown="Short",
+    )
+    assert format_granola_local_time(note) == "9:30 AM PDT"
+    block = format_granola_block(note)
+    assert block.split("\n", 1)[0] == (
+        "#### [Quarterly yoghurt budget review]"
+        "(https://notes.granola.ai/d/f3e45e0f-24cc-480b-9a6c-8b1f5e3d7a2c) · 9:30 AM PDT"
+    )
+
+
+def test_format_granola_local_time_falls_back_to_created_at():
+    note = _note(created_at="2026-09-05T20:00:00Z")
+    assert format_granola_local_time(note) == DEFAULT_HEADING_TIME
+
+
+def test_format_granola_local_time_omits_when_no_timestamp():
+    note = _note(created_at=None, summary_markdown="No clock")
+    assert format_granola_local_time(note) is None
+    heading = format_granola_block(note).split("\n", 1)[0]
+    assert heading == (
+        "#### [Quarterly yoghurt budget review]"
+        "(https://notes.granola.ai/d/f3e45e0f-24cc-480b-9a6c-8b1f5e3d7a2c)"
+    )
+    assert " · " not in heading
+
+
+def test_format_granola_local_time_chicago_cst_winter(monkeypatch):
+    monkeypatch.setenv("SYSTEM_TIMEZONE", "America/Chicago")
+    note = _note(
+        created_at="2026-01-15T20:00:00Z",
+        calendar_event={"scheduled_start_time": "2026-01-15T15:30:00Z"},
+    )
+    assert granola_display_tz().key == "America/Chicago"
+    assert format_granola_local_time(note) == "9:30 AM CST"
+    assert " · 9:30 AM CST" in format_granola_block(note).split("\n", 1)[0]
+
+
+def test_format_granola_local_time_chicago_cdt_summer(monkeypatch):
+    monkeypatch.setenv("SYSTEM_TIMEZONE", "America/Chicago")
+    note = _note(
+        created_at="2026-07-15T20:00:00Z",
+        calendar_event={"scheduled_start_time": "2026-07-15T14:30:00Z"},
+    )
+    assert format_granola_local_time(note) == "9:30 AM CDT"
+    assert " · 9:30 AM CDT" in format_granola_block(note).split("\n", 1)[0]
+
+
+def test_granola_display_tz_defaults_to_chicago_when_unset(monkeypatch):
+    monkeypatch.delenv("SYSTEM_TIMEZONE", raising=False)
+    assert granola_display_tz().key == DEFAULT_DISPLAY_TIMEZONE
+    note = _note(
+        created_at=None,
+        calendar_event={"scheduled_start_time": "2026-01-15T15:30:00Z"},
+    )
+    assert format_granola_local_time(note) == "9:30 AM CST"
+
+
+def test_resync_does_not_backfill_timestamp_on_existing_block():
+    """Dedup on ``<!-- granola:id -->`` leaves pre-timestamp headings alone."""
+    sep_path = f"{JOURNAL_FOLDER}/Sep 5, 2026.md"
+    note = _note(
+        note_id="not_alreadyThere1",
+        title="Older meeting",
+        web_url="https://notes.granola.ai/d/old",
+        calendar_event={"scheduled_start_time": "2026-09-05T16:30:00Z"},
+        summary_markdown="Should not be written",
+    )
+    result, uploaded, _, _, _ = _run_sync(
+        [_list_page([note])],
+        contents_by_path={sep_path: JOURNAL_WITH_SUMMARY_BLOCK},
+        now=datetime(2026, 9, 6, 18, 0, tzinfo=timezone.utc),
+    )
+    assert result["skipped"] == 1
+    assert result["inserted"] == 0
+    assert uploaded == []
+    assert " · " not in JOURNAL_WITH_SUMMARY_BLOCK
+    assert "#### [Older meeting](https://notes.granola.ai/d/old)\n" in JOURNAL_WITH_SUMMARY_BLOCK
 
 
 def test_format_granola_block_falls_back_to_summary_text():
@@ -642,8 +741,11 @@ def test_hydrate_always_gets_note_detail_even_when_list_has_url():
     assert any(listed["id"] in url for url in detail_urls)
     content = uploaded[0]["content"]
     assert (
-        "#### [Quarterly yoghurt budget review]"
-        "(https://notes.granola.ai/d/f3e45e0f-24cc-480b-9a6c-8b1f5e3d7a2c)\n"
+        _title_heading(
+            "Quarterly yoghurt budget review",
+            "https://notes.granola.ai/d/f3e45e0f-24cc-480b-9a6c-8b1f5e3d7a2c",
+        )
+        + "\n"
         "<!-- granola:not_1d3tmYTlCICgjy -->\n"
         "\n"
         "## Church\n"
@@ -706,17 +808,19 @@ def test_second_note_is_separated_by_horizontal_rule():
     )
     assert action == "inserted"
     section = updated[updated.index(TRANSCRIPT_NOTES_HEADER):]
+    first_heading = _title_heading("First meeting", "https://notes.granola.ai/d/first")
+    second_heading = _title_heading("Second meeting", "https://notes.granola.ai/d/second")
     assert section.startswith(
         "### Transcript Notes\n"
         "\n"
-        "#### [First meeting](https://notes.granola.ai/d/first)\n"
+        f"{first_heading}\n"
         "<!-- granola:not_first00000001 -->\n"
         "\n"
         "First summary\n"
         "\n"
         "---\n"
         "\n"
-        "#### [Second meeting](https://notes.granola.ai/d/second)\n"
+        f"{second_heading}\n"
         "<!-- granola:not_second0000002 -->\n"
         "\n"
         "Second summary"
@@ -846,17 +950,19 @@ def test_replace_existing_first_and_last_keep_separator_shape():
     )
     assert action == "replaced"
     section = updated[updated.index(TRANSCRIPT_NOTES_HEADER):]
+    first_heading = _title_heading("First meeting", "https://notes.granola.ai/d/first")
+    second_heading = _title_heading("Second meeting", "https://notes.granola.ai/d/second")
     assert section.startswith(
         "### Transcript Notes\n"
         "\n"
-        "#### [First meeting](https://notes.granola.ai/d/first)\n"
+        f"{first_heading}\n"
         "<!-- granola:not_first00000001 -->\n"
         "\n"
         "First summary rewritten\n"
         "\n"
         "---\n"
         "\n"
-        "#### [Second meeting](https://notes.granola.ai/d/second)\n"
+        f"{second_heading}\n"
     )
     assert "First summary\n" not in section
 

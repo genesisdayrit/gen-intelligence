@@ -11,6 +11,7 @@ from __future__ import annotations
 import logging
 import os
 from datetime import date, datetime, timedelta, timezone
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from dotenv import load_dotenv
 
@@ -39,6 +40,9 @@ logger = logging.getLogger(__name__)
 CURSOR_REDIS_KEY = "granola:notes:cursor"
 TRANSCRIPT_NOTES_HEADER = "### Transcript Notes"
 SEED_LOOKBACK_MINUTES = 15
+# Heading times (CST/CDT in Austin). Unset SYSTEM_TIMEZONE falls back here;
+# scheduled jobs still use config.SYSTEM_TZ (America/Los_Angeles when unset).
+DEFAULT_DISPLAY_TIMEZONE = "America/Chicago"
 
 # Daily-journal ### siblings only. Transcript Notes is last in the template,
 # so the insert window usually runs to EOF. An existing mid-note heading
@@ -156,6 +160,44 @@ def meeting_start_value(note: dict) -> object:
     )
 
 
+def granola_display_tz() -> ZoneInfo:
+    """IANA zone for Granola heading times.
+
+    Reads ``SYSTEM_TIMEZONE`` (same env as journal dating / crons). Defaults
+    to ``America/Chicago`` (Austin) when unset or unknown.
+    """
+    name = (os.getenv("SYSTEM_TIMEZONE") or "").strip() or DEFAULT_DISPLAY_TIMEZONE
+    try:
+        return ZoneInfo(name)
+    except ZoneInfoNotFoundError:
+        logger.warning(
+            "Unknown SYSTEM_TIMEZONE %r; using %s",
+            name,
+            DEFAULT_DISPLAY_TIMEZONE,
+        )
+        return ZoneInfo(DEFAULT_DISPLAY_TIMEZONE)
+
+
+def format_granola_local_time(note: dict) -> str | None:
+    """Local wall clock for the heading, e.g. ``9:30 AM CST``.
+
+    Prefers meeting start; falls back to ``created_at``. Returns None when
+    neither parses (do not invent ``now`` — that would lie on the heading).
+    """
+    local = None
+    for value in (meeting_start_value(note), note.get("created_at")):
+        parsed = parse_highlight_datetime(value)
+        if parsed is not None:
+            local = parsed.astimezone(granola_display_tz())
+            break
+    if local is None:
+        return None
+    hour12 = local.hour % 12 or 12
+    ampm = "AM" if local.hour < 12 else "PM"
+    abbrev = local.tzname() or local.strftime("%Z")
+    return f"{hour12}:{local.strftime('%M')} {ampm} {abbrev}"
+
+
 def note_local_datetime(note: dict, now: datetime | None = None) -> datetime:
     """Local time for journal dating: meeting start, else created_at."""
     for value in (meeting_start_value(note), note.get("created_at")):
@@ -222,7 +264,7 @@ def format_granola_block(note: dict) -> str | None:
 
     Shape::
 
-        #### [Title](web_url)
+        #### [Title](web_url) · 9:30 AM CST
         <!-- granola:not_… -->
 
         <summary_markdown>
@@ -237,6 +279,9 @@ def format_granola_block(note: dict) -> str | None:
         heading = f"#### [{safe_title}]({url})"
     else:
         heading = f"#### {title}"
+    time_label = format_granola_local_time(note)
+    if time_label:
+        heading = f"{heading} · {time_label}"
     parts = [heading, granola_html_comment(nid)]
     summary = note_summary_body(note)
     if summary:

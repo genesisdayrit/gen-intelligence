@@ -50,8 +50,10 @@ DROPBOX_ACCESS_SECRET=your_app_secret
 DROPBOX_REFRESH_TOKEN=your_refresh_token
 DROPBOX_OBSIDIAN_VAULT_PATH=/obsidian/personal
 
-# Timezone (America/Los_Angeles in prod). Midnight–2:59am belongs to the previous journal day.
-SYSTEM_TIMEZONE=America/Los_Angeles
+# Timezone (IANA). Journal dating, 3am rollover, scheduled jobs, and Granola
+# heading times all read SYSTEM_TIMEZONE. Austin is America/Chicago (CST/CDT).
+# Granola headings default to America/Chicago when this is unset.
+SYSTEM_TIMEZONE=America/Chicago
 
 # Redis
 REDIS_HOST=localhost
@@ -146,18 +148,20 @@ curl http://localhost:8000/scheduler/jobs
 ```markdown
 ### Transcript Notes
 
-#### [Title](https://notes.granola.ai/d/…)
+#### [Title](https://notes.granola.ai/d/…) · 9:30 AM CST
 <!-- granola:not_… -->
 
 <summary_markdown>
 
 ---
 
-#### [Next title](https://notes.granola.ai/d/…)
+#### [Next title](https://notes.granola.ai/d/…) · 2:00 PM CST
 <!-- granola:not_… -->
 
 <summary_markdown>
 ```
+
+The ` · 9:30 AM CST` suffix uses the meeting start (`calendar_event.scheduled_start_time`, or `meeting_start` / `meetingStartAt`), else `created_at`, converted with `SYSTEM_TIMEZONE` (`America/Chicago` when unset). `%Z` is CST or CDT. Existing `<!-- granola:not_… -->` blocks are not rewritten on re-sync (no timestamp backfill).
 
 - Prefer `summary_markdown`; fall back to `summary_text` if markdown is empty. Private notes are not written. Never write the full transcript.
 - Separate notes with a horizontal rule (`---` with a blank line on each side). The first note has no leading `---`.
