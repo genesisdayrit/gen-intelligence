@@ -5,6 +5,13 @@ import logging
 import httpx
 import trafilatura
 
+from services.obsidian.utils.substack_essay import (
+    extract_substack_essay_authors,
+    is_placeholder_substack_author,
+    is_substack_page,
+    join_substack_author_label,
+)
+
 logger = logging.getLogger(__name__)
 
 MAX_CONTENT_LENGTH = 50000  # 50K character limit for extracted text
@@ -26,8 +33,15 @@ def fetch_web_content(url: str, timeout: float = DEFAULT_TIMEOUT) -> dict:
             - author: str | None
             - date: str | None
             - body_text: str | None
+            - substack_authors: list[str] | None (Substack essays only)
     """
-    result = {"title": None, "author": None, "date": None, "body_text": None}
+    result = {
+        "title": None,
+        "author": None,
+        "date": None,
+        "body_text": None,
+        "substack_authors": None,
+    }
 
     try:
         # Fetch HTML using httpx (consistent with existing patterns)
@@ -72,6 +86,15 @@ def fetch_web_content(url: str, timeout: float = DEFAULT_TIMEOUT) -> dict:
             result["title"] = metadata.title
             result["author"] = metadata.author
             result["date"] = metadata.date
+
+        if is_substack_page(url, html):
+            names = extract_substack_essay_authors(html, url=url)
+            if names:
+                result["substack_authors"] = names
+                if is_placeholder_substack_author(result["author"]) or not (
+                    result["author"] or ""
+                ).strip():
+                    result["author"] = join_substack_author_label(names)
 
     except httpx.RequestError as e:
         logger.warning("Failed to fetch content from %s: %s", url[:100], e)
