@@ -121,8 +121,6 @@ Later YouTube / Reader `category=video` highlights append `- "quote" ([Link](htt
 | `READWISE_TOKEN` | Yes (for Reader save) | Readwise access token for `POST /api/v3/save/` (same token as highlight export). Missing token is logged; KH write still succeeds. |
 | `SYSTEM_TIMEZONE` | No | Timezone for dates (default: US/Eastern) |
 
-`SUPADATA_API_KEY` is unused and can be removed from the host after deploy.
-
 ## Key Functions in `add_youtube_link.py`
 
 ```python
