@@ -15,8 +15,8 @@ from services.dropbox.client import get_dropbox_client as _get_dropbox_client
 from services.obsidian.utils.template_boundary import (
     fallback_webhook_insert_index,
     hub_updates_insert_index,
+    is_daily_action_section_boundary,
     is_template_boundary,
-    is_webhook_scan_stop,
     placement_limit,
 )
 
@@ -207,11 +207,7 @@ def _upsert_daily_action_manus(task_id: str, task_title: str, task_url: str) -> 
                 insert_index = header_index + 1
                 for i in range(header_index + 1, scan_end):
                     line = lines[i]
-                    if line.strip().startswith('#'):
-                        break
-                    elif line.strip() == '---':
-                        break
-                    elif is_webhook_scan_stop(line):
+                    if is_daily_action_section_boundary(line):
                         break
                     elif line.strip() == '':
                         break
@@ -436,7 +432,11 @@ def _upsert_weekly_cycle_manus(task_id: str, task_title: str, task_url: str) -> 
                 insert_index = header_index + 1
                 for i in range(header_index + 1, day_section_end):
                     line = lines[i]
-                    if line.strip().startswith('#'):
+                    if (
+                        line.strip() in section_order
+                        or DAY_SECTION_PATTERN.match(line.strip())
+                        or line.strip() == "---"
+                    ):
                         break
                     elif line.strip() == '':
                         break

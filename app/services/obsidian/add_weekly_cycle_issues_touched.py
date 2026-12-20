@@ -22,9 +22,32 @@ INITIATIVE_UPDATES_HEADER = "##### Initiative Updates:"
 PROJECT_UPDATES_HEADER = "##### Project Updates:"
 COMPLETED_TASKS_HEADER = "##### Completed Tasks:"
 ISSUES_TOUCHED_HEADER = "##### Linear Issues Touched:"
+MANUS_TASKS_HEADER = "##### Manus Tasks:"
+
+_WEEKLY_HUB_SECTION_HEADERS = frozenset({
+    INITIATIVE_UPDATES_HEADER,
+    PROJECT_UPDATES_HEADER,
+    COMPLETED_TASKS_HEADER,
+    ISSUES_TOUCHED_HEADER,
+    MANUS_TASKS_HEADER,
+})
 
 # Patterns
 DAY_SECTION_PATTERN = re.compile(r'^### (Wednesday|Thursday|Friday|Saturday|Sunday|Monday|Tuesday) -', re.MULTILINE)
+
+
+def _is_weekly_section_boundary(line: str) -> bool:
+    """True for a real weekly-cycle hub header, day section, or `---`.
+
+    Linear update bodies may contain `##` / `###` headings; those must not
+    end `##### Linear Issues Touched:`.
+    """
+    stripped = line.strip()
+    return (
+        stripped in _WEEKLY_HUB_SECTION_HEADERS
+        or stripped == "---"
+        or bool(DAY_SECTION_PATTERN.match(stripped))
+    )
 
 
 
@@ -222,7 +245,7 @@ def upsert_weekly_cycle_issue_touched(
                 in_issues_section = True
                 continue
             if in_issues_section:
-                if lines[i].strip().startswith('#') or lines[i].strip() == '---':
+                if _is_weekly_section_boundary(lines[i]):
                     break
                 if identifier_pattern.match(lines[i]):
                     existing_line_index = i
@@ -251,7 +274,7 @@ def upsert_weekly_cycle_issue_touched(
                     line = lines[i]
                     if line.strip() == '':
                         break
-                    elif line.strip().startswith('#') or line.strip() == '---':
+                    elif _is_weekly_section_boundary(line):
                         break
                     else:
                         insert_index = i + 1

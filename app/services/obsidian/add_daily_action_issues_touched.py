@@ -13,9 +13,9 @@ from services.obsidian.utils.dropbox_rev_safe import update_with_retry
 from services.dropbox.client import get_dropbox_client as _get_dropbox_client
 from services.obsidian.utils.template_boundary import (
     fallback_webhook_insert_index,
+    is_daily_action_section_boundary,
     is_mindfold_appended_marker,
     is_template_boundary,
-    is_webhook_scan_stop,
 )
 
 load_dotenv()
@@ -213,7 +213,9 @@ def _find_issues_touched_insert_position(lines: list[str], daily_review_end_line
             in_todoist = False
             in_project = False
             continue
-        elif stripped.startswith('#') or stripped == '---' or is_webhook_scan_stop(line):
+        elif is_daily_action_section_boundary(line):
+            # Next hub section, hub-slot, Main Thread, `---`, or template —
+            # not arbitrary `##` / `###` headings inside an update body.
             if in_todoist:
                 todoist_end = i
                 in_todoist = False
@@ -312,11 +314,7 @@ def upsert_daily_action_issue_touched(
                     in_issues_section = True
                     continue
                 if in_issues_section:
-                    if (
-                        line.strip().startswith('#')
-                        or line.strip() == '---'
-                        or is_webhook_scan_stop(line)
-                    ):
+                    if is_daily_action_section_boundary(line):
                         break
                     if identifier_pattern.match(line):
                         existing_line_index = i
@@ -341,11 +339,7 @@ def upsert_daily_action_issue_touched(
                         if section_found:
                             if line.strip() == '':
                                 break
-                            elif (
-                                line.strip().startswith('#')
-                                or line.strip() == '---'
-                                or is_webhook_scan_stop(line)
-                            ):
+                            elif is_daily_action_section_boundary(line):
                                 break
                             else:
                                 insert_index = i + 1

@@ -14,8 +14,8 @@ from services.dropbox.client import get_dropbox_client as _get_dropbox_client
 from services.obsidian.utils.template_boundary import (
     fallback_webhook_insert_index,
     hub_updates_insert_index,
+    is_daily_action_section_boundary,
     is_template_boundary,
-    is_webhook_scan_stop,
     placement_limit,
     url_in_main_thread_snapshot,
 )
@@ -161,11 +161,6 @@ def _get_section_order() -> list[str]:
     return [INITIATIVE_UPDATES_HEADER, PROJECT_UPDATES_HEADER, TODOIST_COMPLETED_HEADER, ISSUES_TOUCHED_HEADER, MANUS_TASKS_HEADER]
 
 
-def _is_section_header(line: str) -> bool:
-    """Check if a line is a known section header."""
-    return line.strip() in _get_section_order()
-
-
 def upsert_daily_action_update(section_type: str, url: str, parent_name: str, content: str) -> dict:
     """Upsert an initiative or project update to today's Daily Action note.
 
@@ -236,9 +231,7 @@ def upsert_daily_action_update(section_type: str, url: str, parent_name: str, co
                     line = lines[i]
                     if LOG_ENTRY_PATTERN.match(line):
                         break
-                    elif _is_section_header(line):
-                        break
-                    elif is_webhook_scan_stop(line):
+                    elif is_daily_action_section_boundary(line):
                         break
                     else:
                         entry_end = i + 1
@@ -248,7 +241,7 @@ def upsert_daily_action_update(section_type: str, url: str, parent_name: str, co
                 next_line_index = existing_line_index + 1
                 if next_line_index < len(lines):
                     next_line = lines[next_line_index]
-                    if LOG_ENTRY_PATTERN.match(next_line) or _is_section_header(next_line) or is_webhook_scan_stop(next_line):
+                    if LOG_ENTRY_PATTERN.match(next_line) or is_daily_action_section_boundary(next_line):
                         lines.insert(next_line_index, '')
                 action = "updated"
             else:
@@ -268,9 +261,7 @@ def upsert_daily_action_update(section_type: str, url: str, parent_name: str, co
                     insert_index = header_index + 1
                     for i in range(header_index + 1, scan_end):
                         line = lines[i]
-                        if _is_section_header(line):
-                            break
-                        elif is_webhook_scan_stop(line):
+                        if is_daily_action_section_boundary(line):
                             break
                         else:
                             insert_index = i + 1
@@ -280,7 +271,7 @@ def upsert_daily_action_update(section_type: str, url: str, parent_name: str, co
                     lines.insert(insert_index, log_entry)
                     next_line_index = insert_index + 1
                     if next_line_index < len(lines):
-                        if _is_section_header(lines[next_line_index]) or is_webhook_scan_stop(lines[next_line_index]):
+                        if is_daily_action_section_boundary(lines[next_line_index]):
                             lines.insert(next_line_index, '')
                 else:
                     target_order_index = section_order.index(target_header)
