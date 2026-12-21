@@ -22,8 +22,11 @@ without scanning the whole file:
   ignored by placement logic.
 
 All inserters call `is_template_boundary` / `template_end_insert_index`
-/ `fallback_webhook_insert_index` rather than comparing against a
-constant directly, so any future template change only needs a fix here.
+/ `fallback_webhook_insert_index` / `is_daily_action_section_boundary`
+rather than comparing against a constant directly, so any future
+template change only needs a fix here. Hub-section walks must use
+`is_daily_action_section_boundary` instead of `str.startswith("#")`,
+because Linear update bodies contain `##` / `###` markdown headings.
 
 Current notes may also have `##### <initiative>` proposed-work headers
 immediately after the template `---`. Those stay at the bottom;
@@ -46,6 +49,18 @@ _TEMPLATE_BOUNDARY_RE = re.compile(r"^Vision Objective\s+\d")
 # Exactly five hashes: `##### Hub OS`, not `### Initiative Updates:` or `######`.
 _INITIATIVE_WORK_HEADER_RE = re.compile(r"^#{5}\s+\S")
 _MAIN_THREAD_HEADER_RE = re.compile(r"^####\s+Main Thread\b")
+_DAILY_REVIEW_HEADER_RE = re.compile(r"^(?:#{1,6}\s+)?Daily Review:?\s*$")
+
+# Canonical Daily Action hub section headers (webhook-written, top of note).
+# Linear Initiative/Project Update bodies may contain `##` / `###` headings
+# (`## Previous Day's Wins`, `### Zeitgeist`, etc.); those are NOT hub headers.
+DAILY_ACTION_HUB_SECTION_HEADERS = frozenset({
+    "### Initiative Updates:",
+    "### Project Updates:",
+    "### Completed Tasks on Todoist:",
+    "### Linear Issues Touched:",
+    "### Manus Tasks:",
+})
 
 
 def is_template_boundary(line: str) -> bool:
@@ -99,6 +114,35 @@ def is_webhook_scan_stop(line: str) -> bool:
         or is_main_thread_header(line)
         or is_daily_plan_slot(line)
         or is_template_boundary(line)
+    )
+
+
+def is_daily_action_hub_section_header(line: str) -> bool:
+    """True for a real Daily Action hub section header, not body headings.
+
+    Matches `### Initiative Updates:`, `### Project Updates:`,
+    `### Completed Tasks on Todoist:`, `### Linear Issues Touched:`,
+    `### Manus Tasks:`, and Daily Review (`Daily Review:`, `## Daily Review`).
+    Does not match `## Previous Day's Wins`, `### Zeitgeist`, or other
+    markdown headings that live inside a Linear update body.
+    """
+    stripped = line.strip()
+    if stripped in DAILY_ACTION_HUB_SECTION_HEADERS:
+        return True
+    return _DAILY_REVIEW_HEADER_RE.match(stripped) is not None
+
+
+def is_daily_action_section_boundary(line: str) -> bool:
+    """True if a Daily Action hub-section walk should stop at this line.
+
+    Stops on known hub section headers, a standalone `---`, webhook scan
+    stops (hub-slot, Main Thread, template, mindfold dump), but not on
+    arbitrary `#` / `##` / `###` headings inside an update body.
+    """
+    return (
+        is_daily_action_hub_section_header(line)
+        or line.strip() == "---"
+        or is_webhook_scan_stop(line)
     )
 
 
@@ -187,14 +231,11 @@ def template_end_insert_index(lines: list[str]) -> int:
         if is_initiative_work_header(scan[i]):
             i += 1
             continue
-        if (
-            stripped.startswith("#")
-            or is_template_boundary(scan[i])
-            or is_hub_updates_slot(scan[i])
-            or is_main_thread_header(scan[i])
-            or is_daily_plan_slot(scan[i])
-            or stripped.startswith("Daily Review")
-        ):
+        # Hub headers / slots / Daily Review / Vision Objective end the
+        # ##### walk. Arbitrary `##` / `###` body headings do not, and
+        # neither does a later `---` (the template divider was already
+        # consumed as last_divider).
+        if is_daily_action_hub_section_header(scan[i]) or is_webhook_scan_stop(scan[i]):
             break
         i += 1
     return i

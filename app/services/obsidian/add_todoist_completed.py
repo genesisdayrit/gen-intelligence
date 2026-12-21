@@ -14,9 +14,9 @@ from services.obsidian.utils.dropbox_rev_safe import update_with_retry
 from services.dropbox.client import get_dropbox_client as _get_dropbox_client
 from services.obsidian.utils.template_boundary import (
     fallback_webhook_insert_index,
+    is_daily_action_section_boundary,
     is_mindfold_appended_marker,
     is_template_boundary,
-    is_webhook_scan_stop,
 )
 
 load_dotenv()
@@ -200,8 +200,9 @@ def _find_todoist_insert_position(lines: list[str], daily_review_end_line: int) 
                 in_project = False
             issues_touched_line = i
             continue
-        elif stripped.startswith('#') or stripped == '---' or is_webhook_scan_stop(line):
-            # Another section header, hub-slot, Main Thread, or separator
+        elif is_daily_action_section_boundary(line):
+            # Next hub section, hub-slot, Main Thread, `---`, or template —
+            # not arbitrary `##` / `###` headings inside an update body.
             if in_initiative:
                 initiative_end = i
                 in_initiative = False
