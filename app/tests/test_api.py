@@ -135,6 +135,59 @@ def test_share_link_requires_url():
     assert response.status_code == 422
 
 
+@patch("main._process_youtube_link")
+@patch("main._process_shared_link")
+@patch("main._process_spotify_episode_link")
+def test_share_link_routes_spotify_episode_when_title_is_url(
+    mock_spotify, mock_shared, mock_youtube
+):
+    """iOS share sheet sends the Spotify URL as both url and title."""
+    url = (
+        "https://open.spotify.com/episode/597oFlEyEjlnvdBjG6Ced8"
+        "?si=1X_XZdToQEigot0W__fGZg&utm_source=copy-link"
+    )
+    response = client.post(
+        "/share/link",
+        json={"url": url, "title": url},
+        headers={"X-API-Key": "test-link-api-key"},
+    )
+    assert response.status_code == 202
+    body = response.json()
+    assert body["status"] == "accepted"
+    assert "Spotify episode" in body["message"]
+    assert "vault_name" in body
+    assert "file_path" in body
+    mock_spotify.assert_called_once_with(url, url)
+    mock_shared.assert_not_called()
+    mock_youtube.assert_not_called()
+
+
+@patch("main._process_youtube_link")
+@patch("main._process_shared_link")
+@patch("main._process_spotify_episode_link")
+def test_share_link_still_routes_generic_and_youtube(
+    mock_spotify, mock_shared, mock_youtube
+):
+    """Spotify routing must not steal YouTube or generic web links."""
+    generic = client.post(
+        "/share/link",
+        json={"url": "https://example.com/article", "title": "Example"},
+        headers={"X-API-Key": "test-link-api-key"},
+    )
+    assert generic.status_code == 202
+    mock_shared.assert_called_once()
+    mock_spotify.assert_not_called()
+
+    youtube = client.post(
+        "/share/link",
+        json={"url": "https://www.youtube.com/watch?v=dQw4w9WgXcQ", "title": "Rick"},
+        headers={"X-API-Key": "test-link-api-key"},
+    )
+    assert youtube.status_code == 202
+    mock_youtube.assert_called_once()
+    mock_spotify.assert_not_called()
+
+
 # Share readiness (health) endpoint tests
 def test_share_health_requires_api_key():
     """Share health endpoint rejects requests without API key."""

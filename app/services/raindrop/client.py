@@ -60,9 +60,10 @@ def normalize_bookmark_url(url: str) -> str:
     """Stable identity for a Raindrop bookmark.
 
     YouTube watch / youtu.be / shorts / m. collapse to
-    ``https://www.youtube.com/watch?v=<id>``. Tracking params (``si``,
-    ``is``, ``utm_*``), fragments, and a trailing slash are stripped;
-    scheme and host are lowercased.
+    ``https://www.youtube.com/watch?v=<id>``. Spotify episode URLs
+    collapse to ``https://open.spotify.com/episode/<id>``. Tracking
+    params (``si``, ``is``, ``utm_*``), fragments, and a trailing slash
+    are stripped; scheme and host are lowercased.
     """
     text = (url or "").strip()
     if not text:
@@ -84,6 +85,19 @@ def normalize_bookmark_url(url: str) -> str:
                 return f"https://www.youtube.com/watch?v={video_id}"
     except Exception:
         logger.debug("YouTube bookmark normalize skipped for %s", cleaned[:80], exc_info=True)
+
+    try:
+        from services.obsidian.add_spotify_episode import (
+            canonical_spotify_episode_url,
+            is_valid_spotify_episode_url,
+        )
+
+        if is_valid_spotify_episode_url(cleaned):
+            canonical = canonical_spotify_episode_url(cleaned)
+            if canonical:
+                return canonical
+    except Exception:
+        logger.debug("Spotify bookmark normalize skipped for %s", cleaned[:80], exc_info=True)
 
     parsed = urlparse(cleaned)
     scheme = (parsed.scheme or "https").lower()

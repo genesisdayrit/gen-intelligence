@@ -97,6 +97,23 @@ def test_normalize_bookmark_url_youtube_variants_and_tracking():
     )
 
 
+def test_normalize_bookmark_url_spotify_episode_canonicalizes():
+    canonical = "https://open.spotify.com/episode/597oFlEyEjlnvdBjG6Ced8"
+    assert (
+        normalize_bookmark_url(
+            "https://open.spotify.com/episode/597oFlEyEjlnvdBjG6Ced8?si=1X_XZdToQEigot0W__fGZg&utm_source=copy-link"
+        )
+        == canonical
+    )
+    assert (
+        normalize_bookmark_url(
+            "https://open.spotify.com/intl-en/episode/597oFlEyEjlnvdBjG6Ced8/"
+        )
+        == canonical
+    )
+    assert normalize_bookmark_url("spotify:episode:597oFlEyEjlnvdBjG6Ced8") == canonical
+
+
 def test_normalize_bookmark_url_strips_utm_slash_and_fragment():
     assert (
         normalize_bookmark_url(

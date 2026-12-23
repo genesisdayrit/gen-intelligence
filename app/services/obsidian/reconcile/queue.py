@@ -191,6 +191,17 @@ def _default_replay(item: dict[str, Any]) -> bool:
         )
         return bool(result.get("success")) and result.get("action") not in {"deferred", "error"}
 
+    if source == "spotify" and kind in {"kh_create", "kh_update"}:
+        from services.obsidian.add_spotify_episode import add_spotify_episode_link
+
+        payload = payload if isinstance(payload, dict) else {}
+        result = add_spotify_episode_link(
+            str(payload.get("url") or item.get("payload_ref") or ""),
+            payload.get("title"),
+            journal_date=payload.get("journal_date"),
+        )
+        return bool(result.get("success")) and result.get("action") not in {"deferred", "error"}
+
     if source == "youtube":
         from services.obsidian.add_youtube_link import (
             add_youtube_link,
