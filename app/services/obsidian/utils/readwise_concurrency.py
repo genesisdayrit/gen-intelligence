@@ -63,7 +63,8 @@ def normalize_knowledge_hub_url(url: str) -> str:
     Strips ``si`` / ``is`` tracking params, trailing slash, URL fragment,
     and lowercases scheme/host. YouTube URLs collapse to
     ``https://www.youtube.com/watch?v=<id>`` so share links and Reader
-    saves lock/debounce as one note.
+    saves lock/debounce as one note. Spotify episode URLs collapse to
+    ``https://open.spotify.com/episode/<id>``.
     """
     text = strip_tracking_query(url)
     if not text:
@@ -77,6 +78,19 @@ def normalize_knowledge_hub_url(url: str) -> str:
                 return f"https://www.youtube.com/watch?v={video_id}"
     except Exception:
         logger.debug("YouTube URL normalize skipped for %s", text[:80], exc_info=True)
+
+    try:
+        from services.obsidian.add_spotify_episode import (
+            canonical_spotify_episode_url,
+            is_valid_spotify_episode_url,
+        )
+
+        if is_valid_spotify_episode_url(text):
+            canonical = canonical_spotify_episode_url(text)
+            if canonical:
+                return canonical
+    except Exception:
+        logger.debug("Spotify episode URL normalize skipped for %s", text[:80], exc_info=True)
 
     parsed = urlparse(text)
     scheme = (parsed.scheme or "https").lower()

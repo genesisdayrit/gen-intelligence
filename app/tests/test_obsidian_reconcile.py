@@ -524,6 +524,10 @@ def test_default_replay_dispatches_conflict_guard_sources():
             return_value={"daily_action_success": True, "daily_action_action": "inserted"},
         ) as manus,
         patch(
+            "services.obsidian.add_spotify_episode.add_spotify_episode_link",
+            return_value={"success": True, "action": "updated"},
+        ) as spotify,
+        patch(
             "services.obsidian.add_youtube_link.add_youtube_link",
             return_value={"success": True, "action": "updated"},
         ) as youtube,
@@ -584,6 +588,16 @@ def test_default_replay_dispatches_conflict_guard_sources():
         )
         assert _default_replay(
             {
+                "source": "spotify",
+                "kind": "kh_update",
+                "payload_ref": "https://open.spotify.com/episode/597oFlEyEjlnvdBjG6Ced8",
+                "payload": {
+                    "url": "https://open.spotify.com/episode/597oFlEyEjlnvdBjG6Ced8"
+                },
+            }
+        )
+        assert _default_replay(
+            {
                 "source": "youtube",
                 "kind": "kh_update",
                 "payload_ref": "https://youtu.be/abcdefghijk",
@@ -620,6 +634,7 @@ def test_default_replay_dispatches_conflict_guard_sources():
     todoist.assert_called_once_with("Task")
     telegram.assert_called_once()
     manus.assert_called_once()
+    spotify.assert_called_once()
     youtube.assert_called_once()
     journal_props.assert_called_once_with(use_today=True)
     issues.assert_called_once()

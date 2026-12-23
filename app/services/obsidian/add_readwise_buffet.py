@@ -2095,6 +2095,15 @@ def _urls_equivalent(want_url: str | None, note_url: str | None) -> bool:
         want_video = _extract_video_id(want_url)
         have_video = _extract_video_id(note_url)
         return bool(want_video and have_video and want_video == have_video)
+    from services.obsidian.add_spotify_episode import (
+        extract_spotify_episode_id,
+        is_valid_spotify_episode_url,
+    )
+
+    if is_valid_spotify_episode_url(want_url) and is_valid_spotify_episode_url(note_url):
+        want_episode = extract_spotify_episode_id(want_url)
+        have_episode = extract_spotify_episode_id(note_url)
+        return bool(want_episode and have_episode and want_episode == have_episode)
     return False
 
 
@@ -2222,6 +2231,17 @@ def _identity_search_terms(
             if video_id:
                 add("watch_v", f"watch?v={video_id}")
                 add("video_id", video_id)
+        from services.obsidian.add_spotify_episode import (
+            canonical_spotify_episode_url,
+            extract_spotify_episode_id,
+            is_valid_spotify_episode_url,
+        )
+
+        if is_valid_spotify_episode_url(stripped):
+            episode_id = extract_spotify_episode_id(stripped)
+            if episode_id:
+                add("url", canonical_spotify_episode_url(stripped) or stripped)
+                add("episode_id", episode_id)
     add("readwise_book_id", readwise_book_id)
     add("readwise_id", readwise_id)
     for stem in title_only_stems or []:

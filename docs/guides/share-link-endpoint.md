@@ -45,10 +45,11 @@ POST /share/link
 
 1. **Authentication**: Validates `X-API-Key` header against `LINK_SHARE_API_KEY` env var
 2. **Background Processing**: Returns 202 immediately, processes via `BackgroundTasks`
-3. **Folder Discovery**: Finds folder ending with `_Knowledge-Hub` in vault
-4. **Filename Sanitization**: Replaces `[\/:*?"<>|]` with `_`
-5. **Duplicate Check**: Skips if file already exists
-6. **File Creation**: Creates markdown file with YAML frontmatter
+3. **URL routing**: YouTube URLs go to `add_youtube_link`. Spotify episode URLs (`open.spotify.com/episode/{id}`, optional `/intl-xx/` prefix, `spotify:episode:{id}` URIs) go to `add_spotify_episode_link`, which fetches metadata from the authenticated Spotify Web API. Detection is URL-only — the iOS share sheet often sends the Spotify URL itself as `title`, and that title is ignored in favor of the episode `name`.
+4. **Folder Discovery**: Finds folder ending with `_Knowledge-Hub` in vault
+5. **Filename Sanitization**: Replaces `[\/:*?"<>|]` with `_`
+6. **Duplicate Check**: Skips if file already exists
+7. **File Creation**: Creates markdown file with YAML frontmatter
 
 ## File Format
 

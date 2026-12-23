@@ -37,6 +37,11 @@ from services.obsidian.add_shared_link import (
     check_save_readiness,
     get_predicted_link_path,
 )
+from services.obsidian.add_spotify_episode import (
+    add_spotify_episode_link,
+    is_unusable_share_title,
+    is_valid_spotify_episode_url,
+)
 from services.obsidian.add_youtube_link import (
     add_youtube_link,
     fetch_youtube_transcript,
@@ -998,6 +1003,55 @@ def _process_shared_link(url: str, title: str | None) -> None:
         logger.error("Failed to save link: %s - %s", url[:100], result["error"])
 
 
+def _process_spotify_episode_link(url: str, title: str | None) -> None:
+    """Background task: Spotify episode KH note, journal buffet, Raindrop.
+
+    Recognition is URL-only. The iOS share sheet often sends the Spotify
+    URL as ``title``; the episode ``name`` from the Web API always wins.
+    Metadata failures fall back to ``add_shared_link`` with a resolved
+    title (never the raw URL).
+    """
+    try:
+        result = add_spotify_episode_link(url, title)
+    except Exception as exc:
+        logger.error(
+            "Unexpected error saving Spotify episode: %s - %s", url[:100], exc
+        )
+        fallback_title = None if is_unusable_share_title(title) else title
+        _process_shared_link(url, fallback_title)
+        return
+
+    if result["success"]:
+        logger.info(
+            "Saved Spotify episode: %s (action=%s stem=%s)",
+            url[:100],
+            result.get("action"),
+            result.get("stem"),
+        )
+        if result.get("action") == "created":
+            _mirror_to_raindrop(
+                result.get("canonical_url") or url,
+                result.get("title"),
+                result.get("description"),
+            )
+        return
+
+    if result.get("fallback"):
+        fallback_title = result.get("title")
+        if is_unusable_share_title(fallback_title):
+            fallback_title = None
+        logger.warning(
+            "Spotify episode metadata unavailable, falling back to shared link: %s",
+            url[:100],
+        )
+        _process_shared_link(result.get("canonical_url") or url, fallback_title)
+        return
+
+    logger.error(
+        "Failed to save Spotify episode: %s - %s", url[:100], result.get("error")
+    )
+
+
 def _save_youtube_reader_document(url: str) -> tuple[dict | None, str | None, str | None]:
     """POST the YouTube URL to Reader and list title/author. Never raises.
 
@@ -1130,7 +1184,30 @@ async def share_link(
             "file_path": path_info["file_path"],
         }
 
-    # Non-YouTube: use generic web content extraction
+    # Spotify episodes: URL-only detection (iOS share sheet sends the URL as title)
+    if is_valid_spotify_episode_url(link_request.url):
+        logger.info(
+            "🎧 Link share (Spotify episode) | url=%s | title=%s",
+            link_request.url[:100],
+            link_request.title[:50] if link_request.title else "(none)",
+        )
+
+        path_info = get_predicted_link_path(link_request.url, link_request.title)
+
+        background_tasks.add_task(
+            _process_spotify_episode_link,
+            link_request.url,
+            link_request.title,
+        )
+
+        return {
+            "status": "accepted",
+            "message": "Spotify episode queued for processing",
+            "vault_name": path_info["vault_name"],
+            "file_path": path_info["file_path"],
+        }
+
+    # Non-YouTube / non-Spotify: use generic web content extraction
     logger.info(
         "🔗 Link share | url=%s | title=%s",
         link_request.url[:100],

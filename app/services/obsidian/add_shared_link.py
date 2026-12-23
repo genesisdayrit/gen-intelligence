@@ -363,6 +363,19 @@ def get_predicted_link_path(url: str, title: str | None = None) -> dict:
     vault_name = vault_path.rstrip('/').split('/')[-1]
     knowledge_hub_folder = os.getenv('OBSIDIAN_KNOWLEDGE_HUB_FOLDER', '_Knowledge-Hub')
     link_title = title if title else _generate_title_from_url(url)
+    try:
+        from services.obsidian.add_spotify_episode import (
+            canonical_spotify_episode_url,
+            is_unusable_share_title,
+            is_valid_spotify_episode_url,
+        )
+
+        if is_valid_spotify_episode_url(url):
+            canonical = canonical_spotify_episode_url(url) or url
+            if is_unusable_share_title(title):
+                link_title = _generate_title_from_url(canonical)
+    except Exception:
+        pass
     filename = _sanitize_filename(link_title) + '.md'
     file_path = f"{knowledge_hub_folder}/{filename}"
 

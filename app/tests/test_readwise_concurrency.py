@@ -129,6 +129,15 @@ def test_normalize_youtube_collapses_to_watch_v():
     )
 
 
+def test_normalize_spotify_episode_collapses_to_canonical():
+    assert (
+        normalize_knowledge_hub_url(
+            "https://open.spotify.com/episode/597oFlEyEjlnvdBjG6Ced8?si=share&utm_source=copy-link"
+        )
+        == "https://open.spotify.com/episode/597oFlEyEjlnvdBjG6Ced8"
+    )
+
+
 def test_highlight_and_document_share_normalized_url_identity():
     highlight = _highlight_payload()
     document = _reader_payload(
