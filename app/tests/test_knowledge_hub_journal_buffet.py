@@ -247,6 +247,7 @@ def _shared_patches(mock_dbx, **web):
         "title": web.get("title", "My Article"),
         "author": web.get("author"),
         "body_text": web.get("body_text"),
+        "substack_authors": web.get("substack_authors"),
     }
     return [
         patch("services.obsidian.add_shared_link._get_dropbox_client", return_value=mock_dbx),
@@ -947,6 +948,268 @@ def test_reader_document_uses_creator_for_title_by_author_stem():
     assert "readwise.io" not in section
     assert "published:" not in section
     assert "saved:" not in section
+
+
+def _assert_reader_substack_resolution(uploads, *, stem: str, author_yaml: str, heading: str):
+    kh = _kh_upload(uploads)
+    journal = _journal_upload(uploads)
+    assert kh["path"].endswith(f"{stem}.md")
+    assert "[[" not in kh["path"]
+    assert " by Substack.md" not in kh["path"]
+    assert author_yaml in kh["content"]
+    assert 'author: "[[Substack]]"' not in kh["content"]
+    assert f"## {heading}" in kh["content"]
+    section = journal["content"].split("### Content Buffet:")[1].split("### Content Planning")[0]
+    lines = [line for line in section.splitlines() if line.strip()]
+    assert lines == [f"- [[{stem}]]"]
+    assert "[[Substack]]" not in section
+
+
+def test_reader_substack_domain_resolves_page_author():
+    payload = _reader_document_payload(
+        title="Familiar Strangers",
+        author="Substack",
+        source_url="https://yehudismilchtein.substack.com/p/familiar-strangers",
+    )
+    stem = "Familiar Strangers by Yehudis Milchtein"
+    mock_dbx, uploads = _mock_dbx(kh_exists=False)
+    now = LA.localize(datetime(2026, 8, 22, 15, 0))
+
+    with _patched(
+        _shared_patches(
+            mock_dbx,
+            title="Familiar Strangers",
+            author="Substack",
+            substack_authors=["Yehudis Milchtein"],
+        ),
+        "services.obsidian.add_shared_link.datetime",
+    ):
+        result = append_readwise_buffet(payload, now=now)
+
+    assert result["success"] is True
+    assert result["action"] == "created"
+    _assert_reader_substack_resolution(
+        uploads,
+        stem=stem,
+        author_yaml='author: "[[Yehudis Milchtein]]"',
+        heading=stem,
+    )
+
+
+def test_reader_substack_custom_domain_resolves_page_author():
+    payload = _reader_document_payload(
+        title="The Great Raw Chicken Debate",
+        author="substack",
+        source_url="https://www.varghoose.com/p/the-great-raw-chicken-debate",
+    )
+    stem = "The Great Raw Chicken Debate by Michelle Varghese"
+    mock_dbx, uploads = _mock_dbx(kh_exists=False)
+    now = LA.localize(datetime(2026, 8, 22, 15, 0))
+
+    with _patched(
+        _shared_patches(
+            mock_dbx,
+            title="The Great Raw Chicken Debate",
+            author="Substack",
+            substack_authors=["Michelle Varghese"],
+        ),
+        "services.obsidian.add_shared_link.datetime",
+    ):
+        result = append_readwise_buffet(payload, now=now)
+
+    assert result["success"] is True
+    _assert_reader_substack_resolution(
+        uploads,
+        stem=stem,
+        author_yaml='author: "[[Michelle Varghese]]"',
+        heading=stem,
+    )
+
+
+def test_reader_substack_multi_author_filename_and_yaml_list():
+    payload = _reader_document_payload(
+        title="Dimensions of Excellence at SPC",
+        author="Substack",
+        source_url="https://blog.southparkcommons.com/p/dimensions-of-excellence-at-spc",
+    )
+    stem = reader_knowledge_hub_note_stem(
+        payload["title"], "Aditya Agarwal, Gopal Raman"
+    )
+    mock_dbx, uploads = _mock_dbx(kh_exists=False)
+    now = LA.localize(datetime(2026, 8, 22, 15, 0))
+
+    with _patched(
+        _shared_patches(
+            mock_dbx,
+            title=payload["title"],
+            author="Substack",
+            substack_authors=["Aditya Agarwal", "Gopal Raman"],
+        ),
+        "services.obsidian.add_shared_link.datetime",
+    ):
+        result = append_readwise_buffet(payload, now=now)
+
+    assert result["success"] is True
+    _assert_reader_substack_resolution(
+        uploads,
+        stem=stem,
+        author_yaml='author:\n  - "[[Aditya Agarwal]]"\n  - "[[Gopal Raman]]"',
+        heading=stem,
+    )
+    kh = _kh_upload(uploads)
+    assert 'author: "[[Aditya Agarwal]], [[Gopal Raman]]"' not in kh["content"]
+
+
+def test_reader_substack_drops_publication_byline_from_stem_and_yaml():
+    payload = _reader_document_payload(
+        title="The Art of Asking Questions",
+        author="Substack",
+        source_url="https://sublimeinternet.substack.com/p/the-art-of-asking-questions",
+    )
+    stem = "The Art of Asking Questions by Sari Azout"
+    mock_dbx, uploads = _mock_dbx(kh_exists=False)
+    now = LA.localize(datetime(2026, 8, 22, 15, 0))
+
+    with _patched(
+        _shared_patches(
+            mock_dbx,
+            title=payload["title"],
+            author="Substack",
+            substack_authors=["Sari Azout"],
+        ),
+        "services.obsidian.add_shared_link.datetime",
+    ):
+        result = append_readwise_buffet(payload, now=now)
+
+    assert result["success"] is True
+    _assert_reader_substack_resolution(
+        uploads,
+        stem=stem,
+        author_yaml='author: "[[Sari Azout]]"',
+        heading=stem,
+    )
+    kh = _kh_upload(uploads)
+    assert "[[Sublime]]" not in kh["content"]
+    journal = _journal_upload(uploads)
+    assert "Sublime" not in journal["content"]
+
+
+def test_reader_substack_empty_author_still_resolves():
+    payload = _reader_document_payload(
+        title="Familiar Strangers",
+        author=None,
+        source_url="https://yehudismilchtein.substack.com/p/familiar-strangers",
+    )
+    del payload["author"]
+    stem = "Familiar Strangers by Yehudis Milchtein"
+    mock_dbx, uploads = _mock_dbx(kh_exists=False)
+    now = LA.localize(datetime(2026, 8, 22, 15, 0))
+
+    with _patched(
+        _shared_patches(
+            mock_dbx,
+            title=payload["title"],
+            author=None,
+            substack_authors=["Yehudis Milchtein"],
+        ),
+        "services.obsidian.add_shared_link.datetime",
+    ):
+        result = append_readwise_buffet(payload, now=now)
+
+    assert result["success"] is True
+    _assert_reader_substack_resolution(
+        uploads,
+        stem=stem,
+        author_yaml='author: "[[Yehudis Milchtein]]"',
+        heading=stem,
+    )
+
+
+def test_reader_substack_keeps_placeholder_when_resolution_fails():
+    payload = _reader_document_payload(
+        title="Familiar Strangers",
+        author="Substack",
+        source_url="https://yehudismilchtein.substack.com/p/familiar-strangers",
+    )
+    stem = reader_knowledge_hub_note_stem(payload["title"], payload["author"])
+    assert stem == "Familiar Strangers by Substack"
+    mock_dbx, uploads = _mock_dbx(kh_exists=False)
+    now = LA.localize(datetime(2026, 8, 22, 15, 0))
+
+    with _patched(
+        _shared_patches(
+            mock_dbx,
+            title=payload["title"],
+            author="Substack",
+            substack_authors=None,
+        ),
+        "services.obsidian.add_shared_link.datetime",
+    ):
+        result = append_readwise_buffet(payload, now=now)
+
+    assert result["success"] is True
+    kh = _kh_upload(uploads)
+    journal = _journal_upload(uploads)
+    assert kh["path"].endswith(f"{stem}.md")
+    assert 'author: "[[Substack]]"' in kh["content"]
+    section = journal["content"].split("### Content Buffet:")[1].split("### Content Planning")[0]
+    lines = [line for line in section.splitlines() if line.strip()]
+    assert lines == [f"- [[{stem}]]"]
+
+
+def test_reader_real_author_not_replaced_by_substack_bylines():
+    payload = _reader_document_payload(
+        title="Familiar Strangers",
+        author="Casey Newton",
+        source_url="https://yehudismilchtein.substack.com/p/familiar-strangers",
+    )
+    stem = "Familiar Strangers by Casey Newton"
+    mock_dbx, uploads = _mock_dbx(kh_exists=False)
+    now = LA.localize(datetime(2026, 8, 22, 15, 0))
+
+    with _patched(
+        _shared_patches(
+            mock_dbx,
+            title=payload["title"],
+            author="Casey Newton",
+            substack_authors=["Yehudis Milchtein"],
+        ),
+        "services.obsidian.add_shared_link.datetime",
+    ):
+        result = append_readwise_buffet(payload, now=now)
+
+    assert result["success"] is True
+    kh = _kh_upload(uploads)
+    journal = _journal_upload(uploads)
+    assert kh["path"].endswith(f"{stem}.md")
+    assert 'author: "[[Casey Newton]]"' in kh["content"]
+    assert "Yehudis Milchtein" not in kh["path"]
+    section = journal["content"].split("### Content Buffet:")[1].split("### Content Planning")[0]
+    lines = [line for line in section.splitlines() if line.strip()]
+    assert lines == [f"- [[{stem}]]"]
+
+
+def test_ios_share_does_not_add_by_author_to_filename():
+    mock_dbx, uploads = _mock_dbx(kh_exists=False)
+    with _patched(
+        _shared_patches(
+            mock_dbx,
+            title="Familiar Strangers",
+            author="Substack",
+            substack_authors=["Yehudis Milchtein"],
+        ),
+        "services.obsidian.add_shared_link.datetime",
+    ):
+        result = add_shared_link(
+            "https://yehudismilchtein.substack.com/p/familiar-strangers",
+            title="Familiar Strangers",
+        )
+
+    assert result["success"] is True
+    kh = _kh_upload(uploads)
+    assert kh["path"].endswith("Familiar Strangers.md")
+    assert " by " not in kh["path"]
+    assert 'author: "[[Yehudis Milchtein]]"' in kh["content"]
 
 
 def test_reader_document_update_fills_empty_extras_keeps_people_body():
