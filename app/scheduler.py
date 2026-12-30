@@ -29,13 +29,26 @@ logger = logging.getLogger(__name__)
 def _send_cycle_summary_current():
     from scripts.send_cycle_summary_email import run_cycle_summary_email
 
-    return run_cycle_summary_email(current=True, all_initiatives=False)
+    # Tuesday retro: email only (current Wed–Tue cycle), no Obsidian write.
+    return run_cycle_summary_email(
+        current=True,
+        all_initiatives=False,
+        send_email=True,
+        write_obsidian=False,
+    )
 
 
 def _send_cycle_summary_previous():
     from scripts.send_cycle_summary_email import run_cycle_summary_email
 
-    return run_cycle_summary_email(current=False, all_initiatives=False)
+    # Wednesday: Obsidian only. Previous (just-ended) cycle headlines go
+    # into the new Weekly Cycle note; no email and no Gmail credentials.
+    return run_cycle_summary_email(
+        current=False,
+        all_initiatives=False,
+        send_email=False,
+        write_obsidian=True,
+    )
 
 
 def _send_arxiv_email():
@@ -300,7 +313,7 @@ SCHEDULED_JOBS = [
     },
     {
         "id": "send_cycle_summary_email",
-        "name": "Weekly Cycle Summary Email",
+        "name": "Weekly Cycle Headlines to Obsidian",
         "func": _send_cycle_summary_previous,
         "trigger": CronTrigger(
             day_of_week="wed",
