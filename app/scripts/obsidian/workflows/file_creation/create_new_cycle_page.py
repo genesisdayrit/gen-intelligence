@@ -5,14 +5,15 @@ Creates a numbered weekly cycle file with a Wed-Tue date range in the
 vault's _Cycles/_Weekly-Cycles folder. Auto-increments the cycle number
 and skips creation if a file with the same date range exists.
 
-The note body is the vault template
+YAML frontmatter (cycle dates and linked vault properties) is written
+first. The note body is the vault template
 ``*_Templates/cycle-templates/weekly-cycle-review-retro-planning-template.md``
 (sibling of ``weekly_cycle_template.md``; lookup uses that exact stem so
 the sibling is never chosen). The ``_Templates`` folder is resolved by
-suffix, so a numbered prefix like ``15_Templates`` matches. Cycle Start
-and Cycle End date lines are written first; the template body is appended
-verbatim underneath. If a template ever includes YAML frontmatter, that
-block is stripped and ignored (logged).
+suffix, so a numbered prefix like ``15_Templates`` matches. The template
+body is appended verbatim underneath the YAML. If a template ever includes
+YAML frontmatter, that block is stripped and ignored (logged) so generated
+properties are not duplicated or overridden.
 
 The live template already includes Review / Retrospective / Cycle
 Planning plus ``### Wednesday -`` … ``### Tuesday -`` day headings (with
@@ -318,8 +319,8 @@ def _strip_template_frontmatter(content: str) -> str:
     """Return the template body, ignoring YAML frontmatter if present.
 
     The live template is body-only. If frontmatter reappears, strip it and
-    log so generated Cycle Start/End date lines are never duplicated or
-    overridden. A later ``---`` divider in the body is left intact.
+    log so generated YAML properties are never duplicated or overridden.
+    A later ``---`` divider in the body is left intact.
     """
     if not content.startswith("---"):
         return content
@@ -350,7 +351,8 @@ def _strip_template_frontmatter(content: str) -> str:
 
     keys = list(parsed.keys())
     logger.warning(
-        "Ignoring YAML frontmatter on Weekly Cycle template (%s); using generated cycle dates only.",
+        "Ignoring YAML frontmatter on Weekly Cycle template (%s); "
+        "using generated cycle properties only.",
         keys,
     )
     return "\n".join(lines[yaml_end_index + 1:]).lstrip("\n")
@@ -378,25 +380,36 @@ def _hardcoded_day_heading_body() -> str:
 def build_cycle_content(
     cycle_start: datetime,
     cycle_end: datetime,
+    cycle_number: int,
+    *,
+    dbx: dropbox.Dropbox | None = None,
+    vault_path: str | None = None,
+    weekly_cycle_entries: list | None = None,
     template_body: str | None = None,
 ) -> str:
-    """Build create-only cycle note: dates, then template or fallback headings.
+    """Build create-only cycle note: YAML frontmatter, then template or fallback.
 
-    Writers look up exact lines ``### Wednesday -`` … ``### Tuesday -``.
-    When ``template_body`` is set it is used verbatim under the date lines
-    (the live vault template already includes those headings). Otherwise
-    the hardcoded day-heading layout is used. ``---`` separators match the
-    documented Weekly Cycle note shape so completed-task inserts can find
-    the end of a day section.
+    Cycle start/end live only in YAML. Linked properties are resolved even
+    when target notes do not exist yet. When ``template_body`` is set it is
+    used verbatim under the frontmatter (the live vault template already
+    includes day headings). Otherwise the hardcoded day-heading layout is
+    used. Writers look up exact lines ``### Wednesday -`` … ``### Tuesday -``.
     """
-    header = (
-        f"Cycle Start Date: {cycle_start.strftime('%Y-%m-%d')}\n"
-        f"Cycle End Date: {cycle_end.strftime('%Y-%m-%d')}\n"
-        "\n"
+    from scripts.obsidian.workflows.file_updates.update_weekly_cycle_properties import (
+        dump_weekly_cycle_frontmatter,
+        resolve_weekly_cycle_properties,
     )
-    if template_body is not None:
-        return header + template_body
-    return header + _hardcoded_day_heading_body()
+
+    properties = resolve_weekly_cycle_properties(
+        cycle_start,
+        cycle_end,
+        cycle_number,
+        dbx=dbx,
+        vault_path=vault_path,
+        weekly_cycle_entries=weekly_cycle_entries,
+    )
+    body = template_body if template_body is not None else _hardcoded_day_heading_body()
+    return dump_weekly_cycle_frontmatter(properties) + "\n" + body
 
 
 def ensure_weekly_cycle_file(
@@ -437,7 +450,13 @@ def ensure_weekly_cycle_file(
         _load_weekly_cycle_template(dbx, vault_path)
     )
     file_content = build_cycle_content(
-        cycle_start, cycle_end, template_body=template_body
+        cycle_start,
+        cycle_end,
+        new_cycle_number,
+        dbx=dbx,
+        vault_path=vault_path,
+        weekly_cycle_entries=entries,
+        template_body=template_body,
     )
     created = create_or_defer(
         dbx,

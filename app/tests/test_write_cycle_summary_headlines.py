@@ -133,6 +133,35 @@ def test_apply_fills_both_placeholder_sections():
     assert body_after_last.strip().splitlines()[0] != "1."
 
 
+def test_apply_fills_placeholder_sections_under_yaml_frontmatter():
+    """YAML --- fences sit above headings so find_section_span still works."""
+    yaml_prefix = (
+        "---\n"
+        "Cycle Start Date: 2026-11-04\n"
+        "Cycle End Date: 2026-11-10\n"
+        "Previous Cycle:\n"
+        '  - "[[Cycle 151 (Oct. 28 - Nov. 03, 2026)]]"\n'
+        "Next Cycle:\n"
+        '  - "[[Cycle 153 (Nov. 11 - Nov. 17, 2026)]]"\n'
+        "---\n"
+        "\n"
+    )
+    note = yaml_prefix + PLACEHOLDER_NOTE
+    updated, meta = apply_headline_sections(
+        note,
+        format_last_cycle_headline_markdown(LAST_CYCLE_DATA),
+        format_projected_headline_markdown(PROJECTED_DATA),
+    )
+    assert meta == {"last_cycle": "updated", "projected": "updated"}
+    assert updated is not None
+    assert updated.startswith("---\n")
+    assert "Cycle Start Date: 2026-11-04" in updated.split(LAST_CYCLE_HEADING, 1)[0]
+    assert "1. Hub OS" in updated
+    assert "Shipped rev-safe writes" in updated
+    assert "1. **Hub OS**: Land weekly cycle headlines" in updated
+    assert "### Wednesday -" in updated
+
+
 def test_apply_skips_edited_section_and_fills_the_other():
     note = f"""# Weekly Cycle Review
 
