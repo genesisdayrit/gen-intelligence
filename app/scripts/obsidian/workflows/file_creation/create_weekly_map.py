@@ -2,124 +2,201 @@
 """Create weekly map file in Obsidian vault via Dropbox.
 
 Creates a Weekly Map file for the Sunday after next using a template from
-the vault's _Templates/weekly-templates/ folder. Skips if file already exists.
+the vault's ``*_Templates/weekly-templates/`` folder. Skips if the file
+already exists. Generated YAML frontmatter is prepended above the template
+body (any template frontmatter is stripped so it cannot override keys).
 
 Usage:
     python -m scripts.obsidian.workflows.file_creation.create_weekly_map
+    python -m scripts.obsidian.workflows.file_creation.create_weekly_map --date 2027-01-03
 """
+
+from __future__ import annotations
 
 import argparse
 import logging
 import os
 import sys
-from datetime import datetime, timedelta
+from datetime import date, datetime
 
 import dropbox
 import pytz
 from dotenv import load_dotenv
+
 from services.dropbox.client import get_dropbox_client as _get_dropbox_client
+from services.obsidian.utils.dropbox_rev_safe import create_or_defer
+from services.obsidian.utils.period_frontmatter import (
+    VaultPeriodIndex,
+    as_date,
+    build_weekly_map_note,
+    filename_stem,
+    find_folder_ending_with,
+    list_folder_entries,
+    load_vault_period_index,
+    mon_sun_bounds,
+    resolve_weekly_subfolder,
+    strip_frontmatter_body,
+    sunday_after_next,
+    weekly_map_stem,
+)
 
 load_dotenv()
 
 logger = logging.getLogger(__name__)
 
-
-# Timezone
 timezone_str = os.getenv("SYSTEM_TIMEZONE", "America/Los_Angeles")
 
+WEEKLY_MAP_TEMPLATE_SUBFOLDER = "weekly-templates"
+WEEKLY_MAP_TEMPLATE_STEM = "weekly_map_template_w_placeholder"
 
 
-def _find_weekly_folder(dbx: dropbox.Dropbox, vault_path: str) -> str:
-    """Find folder ending with '_Weekly' in the vault."""
-    result = dbx.files_list_folder(vault_path)
-    for entry in result.entries:
-        if isinstance(entry, dropbox.files.FolderMetadata) and entry.name.endswith("_Weekly"):
-            return entry.path_lower
-    raise FileNotFoundError("Could not find a folder ending with '_Weekly' in Dropbox")
+def _now() -> datetime:
+    return datetime.now(pytz.timezone(timezone_str))
 
 
-def _find_templates_folder(dbx: dropbox.Dropbox, vault_path: str) -> str:
-    """Find folder ending with '_Templates' in the vault."""
-    result = dbx.files_list_folder(vault_path)
-    for entry in result.entries:
-        if isinstance(entry, dropbox.files.FolderMetadata) and entry.name.endswith("_Templates"):
-            return entry.path_lower
-    raise FileNotFoundError("Could not find a folder ending with '_Templates' in the Obsidian vault")
+def _find_existing_map_filename(entries: list, file_name: str) -> str | None:
+    target = file_name.lower()
+    for entry in entries:
+        if isinstance(entry, dropbox.files.FileMetadata) and entry.name.lower() == target:
+            return entry.name
+    return None
 
 
-def _get_template_content(dbx: dropbox.Dropbox, templates_folder: str) -> str:
-    """Download the weekly map template from Dropbox."""
-    template_path = f"{templates_folder}/weekly-templates/weekly_map_template_w_placeholder.md"
+def _load_weekly_map_template(dbx: dropbox.Dropbox, vault_path: str) -> str:
+    """Download the weekly map template body, or empty string on failure."""
+    templates_root = find_folder_ending_with(dbx, vault_path, "_Templates")
+    if not templates_root:
+        logger.warning(
+            "Could not find a folder ending with '_Templates'; creating Weekly Map with YAML only."
+        )
+        return ""
+    weekly_templates = find_folder_ending_with(
+        dbx, templates_root, WEEKLY_MAP_TEMPLATE_SUBFOLDER
+    )
+    if not weekly_templates:
+        weekly_templates = f"{templates_root}/{WEEKLY_MAP_TEMPLATE_SUBFOLDER}"
+    template_path = f"{weekly_templates}/{WEEKLY_MAP_TEMPLATE_STEM}.md"
     try:
         _, response = dbx.files_download(template_path)
-        return response.content.decode('utf-8')
-    except dropbox.exceptions.HttpError as e:
-        logger.error(f"Error retrieving template from {template_path}: {e}")
+        raw = response.content.decode("utf-8")
+    except (dropbox.exceptions.ApiError, dropbox.exceptions.HttpError, UnicodeDecodeError) as exc:
+        logger.warning(
+            "Could not download weekly map template from %s: %s. Creating with YAML only.",
+            template_path,
+            exc,
+        )
         return ""
+    return strip_frontmatter_body(raw)
 
 
-def create_weekly_map() -> bool:
+def ensure_weekly_map_file(
+    dbx: dropbox.Dropbox,
+    vault_path: str,
+    sunday: datetime | date,
+    *,
+    index: VaultPeriodIndex | None = None,
+) -> str | None:
+    """Create ``Weekly Map YYYY-MM-DD.md`` for the Sunday week-ending if missing.
+
+    Create-only (``WriteMode.add``). Returns the wikilink stem.
+    """
+    _monday, week_end = mon_sun_bounds(sunday)
+    week_start, week_end = mon_sun_bounds(week_end)
+    file_name = f"{weekly_map_stem(week_end)}.md"
+
+    try:
+        folder_path = resolve_weekly_subfolder(dbx, vault_path, "_Weekly-Maps")
+    except FileNotFoundError as exc:
+        logger.error("Error: %s", exc)
+        return None
+
+    entries = list_folder_entries(dbx, folder_path)
+    existing_name = _find_existing_map_filename(entries, file_name)
+    if existing_name:
+        logger.info(
+            "Weekly map file for '%s' already exists. No new file created.",
+            week_end.isoformat(),
+        )
+        return filename_stem(existing_name)
+
+    vault_index = index if index is not None else load_vault_period_index(dbx, vault_path)
+    template_body = _load_weekly_map_template(dbx, vault_path)
+    file_content = build_weekly_map_note(
+        week_start, week_end, vault_index, body=template_body
+    )
+    upload_path = f"{folder_path}/{file_name}"
+    logger.info("File '%s' does not exist in Dropbox. Creating it now.", file_name)
+    created = create_or_defer(
+        dbx,
+        upload_path,
+        file_content,
+        defer={
+            "source": "create_weekly_map",
+            "kind": "weekly_map",
+            "payload_ref": file_name,
+            "target": upload_path,
+        },
+    )
+    if not created:
+        existing_name = _find_existing_map_filename(
+            list_folder_entries(dbx, folder_path),
+            file_name,
+        )
+        if existing_name:
+            return filename_stem(existing_name)
+        logger.warning("Could not create or find weekly map '%s'.", file_name)
+        return None
+
+    logger.info("Successfully created weekly map file '%s' in Dropbox.", file_name)
+    return filename_stem(file_name)
+
+
+def create_weekly_map(target_sunday: datetime | date | None = None) -> bool:
     """Create a weekly map file in the Obsidian vault.
 
-    Creates a Weekly Map file for the Sunday after next Sunday.
+    When ``target_sunday`` is omitted, creates the Sunday-after-next map,
+    matching the Wednesday 23:00 scheduled job.
 
     Returns:
         True if the file was created or already exists, False on error.
     """
-    dropbox_vault_path = os.getenv('DROPBOX_OBSIDIAN_VAULT_PATH')
+    dropbox_vault_path = os.getenv("DROPBOX_OBSIDIAN_VAULT_PATH")
     if not dropbox_vault_path:
         logger.error("DROPBOX_OBSIDIAN_VAULT_PATH environment variable not set")
         return False
 
     try:
         dbx = _get_dropbox_client()
-        weekly_folder_path = _find_weekly_folder(dbx, dropbox_vault_path)
-        weekly_maps_folder_path = f"{weekly_folder_path}/_Weekly-Maps"
-
-        # Find templates folder and get template content
-        templates_folder_path = _find_templates_folder(dbx, dropbox_vault_path)
-        template_content = _get_template_content(dbx, templates_folder_path)
-
-        # Calculate the title date (Sunday after the upcoming Sunday)
-        system_tz = pytz.timezone(timezone_str)
-        today = datetime.now(system_tz)
-        days_until_sunday = (6 - today.weekday()) % 7
-        next_sunday = today + timedelta(days=days_until_sunday)
-        sunday_after_next = next_sunday + timedelta(days=7)
-        title_date = sunday_after_next.strftime("%Y-%m-%d")
-
-        file_name = f"Weekly Map {title_date}.md"
-        dropbox_file_path = f"{weekly_maps_folder_path}/{file_name}"
-
-        # Check if file already exists
-        try:
-            dbx.files_get_metadata(dropbox_file_path)
-            logger.info(f"Weekly map file for '{title_date}' already exists. No new file created.")
-            return True
-        except dropbox.exceptions.ApiError as e:
-            if not isinstance(e.error, dropbox.files.GetMetadataError):
-                raise
-
-        # File doesn't exist — create it from template
-        logger.info(f"File '{file_name}' does not exist in Dropbox. Creating it now.")
-        dbx.files_upload(template_content.encode('utf-8'), dropbox_file_path)
-        logger.info(f"Successfully created weekly map file '{file_name}' in Dropbox.")
-        return True
-
-    except FileNotFoundError as e:
-        logger.error(f"Error: {e}")
+        sunday = (
+            as_date(target_sunday)
+            if target_sunday is not None
+            else sunday_after_next(_now())
+        )
+        stem = ensure_weekly_map_file(dbx, dropbox_vault_path, sunday)
+        return stem is not None
+    except FileNotFoundError as exc:
+        logger.error("Error: %s", exc)
         return False
-    except Exception as e:
-        logger.error(f"An unexpected error occurred: {e}")
+    except Exception as exc:
+        logger.error("An unexpected error occurred: %s", exc)
         return False
 
 
-def main():
+def main() -> None:
     parser = argparse.ArgumentParser(description="Create weekly map file in Obsidian vault")
-    parser.parse_args()
+    parser.add_argument(
+        "--date",
+        help="Create the Weekly Map for this Sunday YYYY-MM-DD (or the Sunday of that week)",
+    )
+    args = parser.parse_args()
 
     logging.basicConfig(level=logging.INFO, format="%(levelname)s: %(message)s")
-    success = create_weekly_map()
+    target = None
+    if args.date:
+        parsed = datetime.strptime(args.date, "%Y-%m-%d")
+        _monday, sunday = mon_sun_bounds(parsed)
+        target = sunday
+    success = create_weekly_map(target_sunday=target)
     sys.exit(0 if success else 1)
 
 
