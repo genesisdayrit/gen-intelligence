@@ -1,162 +1,193 @@
 #!/usr/bin/env python3
 """Create weekly health review file in Obsidian vault via Dropbox.
 
-Creates a numbered weekly health review file with date range (Wed-Tue)
-in the vault's _Weekly/_Weekly-Health-Review folder. Auto-increments the
-review number and skips creation if a file with the same date range exists.
+Creates a numbered weekly health review file with a Wed–Tue date range
+in the vault's ``*_Weekly/_Weekly-Health-Review`` folder. Auto-increments
+the review number and skips creation if a file with the same date range
+exists. New notes get structured YAML frontmatter with vault wikilinks
+(dates live in YAML only — no plain-text ``Start Date:`` / ``End Date:``).
+
+Scheduled Tuesday 02:00 ``SYSTEM_TZ`` creates next week's review (the
+Wednesday after ``now``). ``--date YYYY-MM-DD`` creates the Wed–Tue note
+containing that date.
 
 Usage:
     python -m scripts.obsidian.workflows.file_creation.create_weekly_health_review_page
+    python -m scripts.obsidian.workflows.file_creation.create_weekly_health_review_page --date 2026-12-30
 """
+
+from __future__ import annotations
 
 import argparse
 import logging
 import os
 import sys
-from datetime import datetime, timedelta
+from datetime import date, datetime
 
 import dropbox
 import pytz
 from dotenv import load_dotenv
+
 from services.dropbox.client import get_dropbox_client as _get_dropbox_client
+from services.obsidian.utils.dropbox_rev_safe import create_or_defer
+from services.obsidian.utils.period_frontmatter import (
+    VaultPeriodIndex,
+    as_date,
+    build_health_review_note,
+    filename_stem,
+    format_wed_tue_range,
+    health_review_stem,
+    list_folder_entries,
+    load_vault_period_index,
+    next_wednesday_after,
+    parse_period_filename,
+    resolve_weekly_subfolder,
+    wed_tue_bounds,
+)
 
 load_dotenv()
 
 logger = logging.getLogger(__name__)
 
-
-# Timezone
 timezone_str = os.getenv("SYSTEM_TIMEZONE", "America/Los_Angeles")
 
 
-
-def _find_weekly_folder(dbx: dropbox.Dropbox, vault_path: str) -> str:
-    """Find folder ending with '_Weekly' in the vault."""
-    result = dbx.files_list_folder(vault_path)
-    for entry in result.entries:
-        if isinstance(entry, dropbox.files.FolderMetadata) and entry.name.endswith("_Weekly"):
-            return entry.path_lower
-    raise FileNotFoundError("Could not find a folder ending with '_Weekly' in Dropbox")
+def _now() -> datetime:
+    return datetime.now(pytz.timezone(timezone_str))
 
 
-def _list_all_entries(dbx: dropbox.Dropbox, folder_path: str) -> list:
-    """List all entries in a Dropbox folder, handling pagination."""
-    entries = []
-    try:
-        response = dbx.files_list_folder(folder_path)
-        entries.extend(response.entries)
-        while response.has_more:
-            response = dbx.files_list_folder_continue(response.cursor)
-            entries.extend(response.entries)
-    except dropbox.exceptions.ApiError as e:
-        logger.error(f"Error fetching folder list from {folder_path}: {e}")
-    return entries
-
-
-def _fetch_last_review_number(dbx: dropbox.Dropbox, health_review_folder: str) -> int:
-    """Get the highest review number from existing files."""
-    entries = _list_all_entries(dbx, health_review_folder)
-    review_files = [
-        entry.name for entry in entries
-        if isinstance(entry, dropbox.files.FileMetadata)
-        and entry.name.startswith("Weekly Health Review ")
-    ]
-    if not review_files:
-        return 0
-    review_numbers = []
-    for f in review_files:
-        try:
-            review_numbers.append(int(f.split(" ")[3]))
-        except (IndexError, ValueError):
-            continue
-    return max(review_numbers) if review_numbers else 0
-
-
-def _date_range_exists(dbx: dropbox.Dropbox, folder_path: str, date_range: str) -> bool:
-    """Check if a file with the given date range already exists."""
-    entries = _list_all_entries(dbx, folder_path)
+def _max_review_number(entries: list) -> int:
+    numbers: list[int] = []
     for entry in entries:
-        if isinstance(entry, dropbox.files.FileMetadata) and date_range in entry.name:
-            return True
-    return False
+        if not isinstance(entry, dropbox.files.FileMetadata):
+            continue
+        parsed = parse_period_filename(entry.name)
+        if parsed is not None and parsed.kind == "Weekly Health Review" and parsed.number:
+            numbers.append(parsed.number)
+        elif entry.name.startswith("Weekly Health Review "):
+            try:
+                numbers.append(int(entry.name.split(" ")[3]))
+            except (IndexError, ValueError):
+                continue
+    return max(numbers) if numbers else 0
 
 
-def create_weekly_health_review_page() -> bool:
+def _find_existing_review_filename(entries: list, date_range: str) -> str | None:
+    needle = date_range.lower()
+    for entry in entries:
+        if isinstance(entry, dropbox.files.FileMetadata) and needle in entry.name.lower():
+            return entry.name
+    return None
+
+
+def ensure_weekly_health_review_file(
+    dbx: dropbox.Dropbox,
+    vault_path: str,
+    target_date: datetime | date,
+    *,
+    index: VaultPeriodIndex | None = None,
+) -> str | None:
+    """Create the Wed–Tue health review containing ``target_date`` if missing.
+
+    Create-only (``WriteMode.add``). Returns the wikilink stem, preserving
+    existing casing when the file is already there. ``None`` on error.
+    """
+    start, end = wed_tue_bounds(target_date)
+    date_range = format_wed_tue_range(start, end)
+
+    try:
+        folder_path = resolve_weekly_subfolder(dbx, vault_path, "_Weekly-Health-Review")
+    except FileNotFoundError as exc:
+        logger.error("Error: %s", exc)
+        return None
+
+    entries = list_folder_entries(dbx, folder_path)
+    existing_name = _find_existing_review_filename(entries, date_range)
+    if existing_name:
+        logger.info(
+            "A file with the date range '%s' already exists. Skipping creation.",
+            date_range,
+        )
+        return filename_stem(existing_name)
+
+    review_number = _max_review_number(entries) + 1
+    file_name = f"{health_review_stem(review_number, start, end)}.md"
+    upload_path = f"{folder_path}/{file_name}"
+    vault_index = index if index is not None else load_vault_period_index(dbx, vault_path)
+    file_content = build_health_review_note(
+        start, end, vault_index, number=review_number
+    )
+    created = create_or_defer(
+        dbx,
+        upload_path,
+        file_content,
+        defer={
+            "source": "create_weekly_health_review_page",
+            "kind": "health_review",
+            "payload_ref": file_name,
+            "target": upload_path,
+        },
+    )
+    if not created:
+        existing_name = _find_existing_review_filename(
+            list_folder_entries(dbx, folder_path),
+            date_range,
+        )
+        if existing_name:
+            return filename_stem(existing_name)
+        logger.warning("Could not create or find weekly health review '%s'.", file_name)
+        return None
+
+    logger.info("Successfully created file '%s' in Dropbox.", file_name)
+    return filename_stem(file_name)
+
+
+def create_weekly_health_review_page(
+    target_date: datetime | date | None = None,
+) -> bool:
     """Create a weekly health review file in the Obsidian vault.
 
-    Creates a numbered health review file with a Wed-Tue date range.
+    When ``target_date`` is omitted, creates next week's review (Wednesday
+    after ``now``), matching the Tuesday 02:00 scheduled job.
 
     Returns:
         True if the file was created or already exists, False on error.
     """
-    dropbox_vault_path = os.getenv('DROPBOX_OBSIDIAN_VAULT_PATH')
+    dropbox_vault_path = os.getenv("DROPBOX_OBSIDIAN_VAULT_PATH")
     if not dropbox_vault_path:
         logger.error("DROPBOX_OBSIDIAN_VAULT_PATH environment variable not set")
         return False
 
     try:
         dbx = _get_dropbox_client()
-        weekly_folder_path = _find_weekly_folder(dbx, dropbox_vault_path)
-        health_review_folder_path = f"{weekly_folder_path}/_Weekly-Health-Review"
-
-        # Verify folder exists
-        try:
-            dbx.files_get_metadata(health_review_folder_path)
-        except dropbox.exceptions.ApiError as e:
-            if isinstance(e.error, dropbox.files.GetMetadataError):
-                raise FileNotFoundError("'_Weekly-Health-Review' subfolder not found")
-            raise
-
-        # Get next review number
-        last_review_number = _fetch_last_review_number(dbx, health_review_folder_path)
-        new_review_number = last_review_number + 1
-
-        # Calculate the next Wednesday
-        system_tz = pytz.timezone(timezone_str)
-        today = datetime.now(system_tz)
-        days_until_next_wednesday = (2 - today.weekday()) % 7
-        if days_until_next_wednesday == 0:
-            days_until_next_wednesday = 7
-        next_wednesday = today + timedelta(days=days_until_next_wednesday)
-        following_tuesday = next_wednesday + timedelta(days=6)
-
-        formatted_wednesday = next_wednesday.strftime("%b. %d")
-        formatted_tuesday = following_tuesday.strftime("%b. %d, %Y")
-
-        date_range = f"({formatted_wednesday} - {formatted_tuesday})"
-
-        # Check if a file with the same date range already exists
-        if _date_range_exists(dbx, health_review_folder_path, date_range):
-            logger.info(f"A file with the date range '{date_range}' already exists. Skipping creation.")
-            return True
-
-        # Create the file
-        file_name = f"Weekly Health Review {new_review_number} {date_range}.md"
-        dropbox_file_path = f"{health_review_folder_path}/{file_name}"
-
-        file_content = (
-            f"Start Date: {next_wednesday.strftime('%Y-%m-%d')}\n"
-            f"End Date: {following_tuesday.strftime('%Y-%m-%d')}\n"
+        target = (
+            as_date(target_date)
+            if target_date is not None
+            else next_wednesday_after(_now())
         )
-
-        dbx.files_upload(file_content.encode('utf-8'), dropbox_file_path)
-        logger.info(f"Successfully created file '{file_name}' in Dropbox.")
-        return True
-
-    except FileNotFoundError as e:
-        logger.error(f"Error: {e}")
+        stem = ensure_weekly_health_review_file(dbx, dropbox_vault_path, target)
+        return stem is not None
+    except FileNotFoundError as exc:
+        logger.error("Error: %s", exc)
         return False
-    except Exception as e:
-        logger.error(f"An unexpected error occurred: {e}")
+    except Exception as exc:
+        logger.error("An unexpected error occurred: %s", exc)
         return False
 
 
-def main():
-    parser = argparse.ArgumentParser(description="Create weekly health review file in Obsidian vault")
-    parser.parse_args()
+def main() -> None:
+    parser = argparse.ArgumentParser(
+        description="Create weekly health review file in Obsidian vault"
+    )
+    parser.add_argument(
+        "--date",
+        help="Create the health review containing this YYYY-MM-DD instead of next Wednesday",
+    )
+    args = parser.parse_args()
 
     logging.basicConfig(level=logging.INFO, format="%(levelname)s: %(message)s")
-    success = create_weekly_health_review_page()
+    target = datetime.strptime(args.date, "%Y-%m-%d") if args.date else None
+    success = create_weekly_health_review_page(target_date=target)
     sys.exit(0 if success else 1)
 
 

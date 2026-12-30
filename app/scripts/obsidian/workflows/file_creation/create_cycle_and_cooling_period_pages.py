@@ -21,7 +21,15 @@ import dropbox
 import pytz
 import redis
 from dotenv import load_dotenv
+
 from services.dropbox.client import get_dropbox_client as _get_dropbox_client
+from services.obsidian.utils.dropbox_rev_safe import create_or_defer
+from services.obsidian.utils.period_frontmatter import (
+    build_long_cycle_note,
+    find_folder_ending_with,
+    load_vault_period_index,
+    parse_period_filename,
+)
 
 load_dotenv()
 
@@ -184,26 +192,28 @@ def _resolve_cycle_dates() -> bool:
 
 # ===== Dropbox File Management =====
 
+def _folder_path_display(entry: dropbox.files.FolderMetadata) -> str:
+    """Prefer Dropbox path_display so creates keep vault casing."""
+    return getattr(entry, "path_display", None) or entry.path_lower
+
+
 def _find_cycles_folder(dbx: dropbox.Dropbox, vault_path: str) -> str:
-    """Find folder containing '_Cycles' in the vault."""
+    """Find folder containing '_Cycles' in the vault (path_display)."""
     result = dbx.files_list_folder(vault_path)
     for entry in result.entries:
         if isinstance(entry, dropbox.files.FolderMetadata) and '_Cycles' in entry.name:
-            return entry.path_lower
+            return _folder_path_display(entry)
     raise FileNotFoundError("Could not find a folder containing '_Cycles' in Dropbox")
 
 
 def _ensure_six_week_cycles_folder(dbx: dropbox.Dropbox, cycles_path: str) -> str:
     """Ensure the _6-Week-Cycles folder exists, creating it if necessary."""
+    existing = find_folder_ending_with(dbx, cycles_path, "_6-Week-Cycles")
+    if existing:
+        return existing
     six_week_path = f"{cycles_path}/_6-Week-Cycles"
-    try:
-        dbx.files_get_metadata(six_week_path)
-    except dropbox.exceptions.ApiError as e:
-        if isinstance(e.error, dropbox.files.GetMetadataError):
-            logger.info("'_6-Week-Cycles' folder not found. Creating it now.")
-            dbx.files_create_folder_v2(six_week_path)
-        else:
-            raise
+    logger.info("'_6-Week-Cycles' folder not found. Creating it now.")
+    dbx.files_create_folder_v2(six_week_path)
     return six_week_path
 
 
@@ -254,7 +264,24 @@ def _get_next_cycle_number(dbx: dropbox.Dropbox, folder_path: str, cycle_type: s
     return latest['number'] + 1
 
 
-def _create_cycle_files(dbx: dropbox.Dropbox, six_week_cycles_path: str) -> bool:
+def _long_cycle_content(filename: str, index) -> str:
+    """YAML-only body for a 6-week cycle or 2-week cooling period note."""
+    parsed = parse_period_filename(filename)
+    if parsed is None:
+        logger.warning("Could not parse long-cycle filename '%s'; creating empty YAML.", filename)
+        return "---\n---\n"
+    return build_long_cycle_note(
+        parsed.start,
+        parsed.end,
+        index,
+        kind=parsed.kind,
+        number=parsed.number,
+    )
+
+
+def _create_cycle_files(
+    dbx: dropbox.Dropbox, six_week_cycles_path: str, vault_path: str
+) -> bool:
     """Create cycle and cooling period files in Dropbox."""
     today_date = datetime.now()
 
@@ -301,17 +328,34 @@ def _create_cycle_files(dbx: dropbox.Dropbox, six_week_cycles_path: str) -> bool
             f"6-Week Cycle {next_cycle_number + 1} ({_format_date_for_filename(next_cycle_start)} - {_format_date_for_filename(next_cycle_end)}).md",
         ])
 
+    index = load_vault_period_index(dbx, vault_path)
+
     for filename in files_to_create:
         file_path = f"{six_week_cycles_path}/{filename}"
         try:
             dbx.files_get_metadata(file_path)
             logger.info(f"File already exists: {filename}")
+            continue
         except dropbox.exceptions.ApiError as e:
-            if isinstance(e.error, dropbox.files.GetMetadataError):
-                dbx.files_upload(b"", file_path)
-                logger.info(f"Created file: {filename}")
-            else:
+            if not isinstance(e.error, dropbox.files.GetMetadataError):
                 logger.error(f"Dropbox API error for {filename}: {e}")
+                continue
+        content = _long_cycle_content(filename, index)
+        created = create_or_defer(
+            dbx,
+            file_path,
+            content,
+            defer={
+                "source": "create_cycle_and_cooling_period_pages",
+                "kind": "long_cycle",
+                "payload_ref": filename,
+                "target": file_path,
+            },
+        )
+        if created:
+            logger.info(f"Created file: {filename}")
+        else:
+            logger.info(f"File already exists or create deferred: {filename}")
 
     return True
 
@@ -341,7 +385,7 @@ def create_cycle_and_cooling_period_pages() -> bool:
         six_week_cycles_path = _ensure_six_week_cycles_folder(dbx, cycles_folder_path)
 
         # Step 3: Create files
-        return _create_cycle_files(dbx, six_week_cycles_path)
+        return _create_cycle_files(dbx, six_week_cycles_path, dropbox_vault_path)
 
     except FileNotFoundError as e:
         logger.error(f"Error: {e}")
