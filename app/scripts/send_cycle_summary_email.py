@@ -10,10 +10,11 @@ Generates and sends a comprehensive weekly summary email containing:
 Usage:
     python -m scripts.send_cycle_summary_email                    # Send for previous cycle
     python -m scripts.send_cycle_summary_email --current          # Send for current cycle
-    python -m scripts.send_cycle_summary_email --dry-run          # Generate without sending
+    python -m scripts.send_cycle_summary_email --dry-run          # Generate without sending or writing
     python -m scripts.send_cycle_summary_email --output email.html # Save HTML to file
     python -m scripts.send_cycle_summary_email --debug            # Enable debug logging
     python -m scripts.send_cycle_summary_email --all-initiatives  # Include all initiatives (not just active)
+    python -m scripts.send_cycle_summary_email --write-obsidian --no-email  # Obsidian-only (Wednesday job)
 
 Requires environment variables:
     - GMAIL_ACCOUNT, GMAIL_PASSWORD (for sending)
@@ -46,6 +47,9 @@ from scripts.generate_next_cycle_headlines import (
 )
 from scripts.linear.sync_utils import fetch_initiatives
 from services.email.gmail_client import send_html_email
+from services.obsidian.write_cycle_summary_headlines import (
+    write_cycle_summary_headlines,
+)
 from scripts.generate_latest_headlines import (
     get_openai_client,
     generate_initiative_headlines,
@@ -73,8 +77,15 @@ def collect_last_cycle_headlines(
     cycle_start: datetime,
     cycle_end: datetime,
     include_all_initiatives: bool = False,
+    include_todoist: bool = True,
 ) -> dict:
     """Generate headlines from completed work in the previous cycle.
+
+    Args:
+        include_todoist: When False, skip the Todoist completions fetch
+            (email-only data not required for the two Obsidian headline
+            sections). Other Linear issues outside initiatives are still
+            summarized.
 
     Returns:
         Dict with initiative_headlines list and other_headlines
@@ -145,9 +156,12 @@ def collect_last_cycle_headlines(
         f"Found {len(all_completed)} total, {len(other_completed)} outside initiatives"
     )
 
-    # Get Todoist completions
-    logger.info("Fetching Todoist completions...")
-    todoist_tasks = fetch_todoist_completions(cycle_start, cycle_end)
+    if include_todoist:
+        logger.info("Fetching Todoist completions...")
+        todoist_tasks = fetch_todoist_completions(cycle_start, cycle_end)
+    else:
+        logger.info("Skipping Todoist completions (not needed for headline sections)")
+        todoist_tasks = []
 
     # Generate "other" headlines (passing existing initiative headlines to avoid duplicates)
     logger.info("Generating other headlines...")
@@ -432,12 +446,27 @@ def build_html_email(
 # =============================================================================
 
 
-def run_cycle_summary_email(current=False, dry_run=False, output=None, all_initiatives=False):
-    """Core logic for generating and sending the cycle summary email.
+def run_cycle_summary_email(
+    current=False,
+    dry_run=False,
+    output=None,
+    all_initiatives=False,
+    send_email=True,
+    write_obsidian=False,
+):
+    """Generate cycle headlines and optionally email / write them to Obsidian.
 
     Callable from both the CLI (main()) and the scheduler.
 
-    Returns True if email was sent (or dry-run completed) successfully.
+    ``send_email=True, write_obsidian=False`` is the Tuesday retro email.
+    ``send_email=False, write_obsidian=True`` is the Wednesday Obsidian write
+    into the new Weekly Cycle note (``cycle_end + 1 day``). Neither side
+    effect runs on ``dry_run``. An Obsidian failure never blocks email, and
+    an email failure never blocks the Obsidian write.
+
+    Returns True if the requested email was sent (or skipped) successfully.
+    Dry-run and Obsidian-only runs return True after completing (or
+    gracefully skipping) their work.
     """
     load_dotenv()
 
@@ -447,37 +476,77 @@ def run_cycle_summary_email(current=False, dry_run=False, output=None, all_initi
 
     logger.info(f"Generating summary for cycle: {cycle_start.date()} to {cycle_end.date()}")
 
+    need_html = bool(send_email or output)
+    include_todoist = need_html
+
     client = get_openai_client()
 
     last_cycle_headlines = collect_last_cycle_headlines(
-        client, cycle_start, cycle_end, all_initiatives
+        client,
+        cycle_start,
+        cycle_end,
+        all_initiatives,
+        include_todoist=include_todoist,
     )
     projected_headlines = collect_projected_headlines(
         client, include_all_initiatives=all_initiatives
     )
-    initiative_completions = collect_initiative_completions(
-        cycle_start, cycle_end, last_cycle_headlines, projected_headlines, all_initiatives
-    )
-    html_content = build_html_email(
-        cycle_start,
-        cycle_end,
-        last_cycle_headlines,
-        projected_headlines,
-        initiative_completions,
-        last_cycle_headlines.get("todoist_tasks", []),
-    )
 
-    if output:
-        output_path = Path(output)
-        output_path.write_text(html_content, encoding="utf-8")
-        logger.info(f"Saved HTML to: {output_path}")
+    html_content = None
+    if need_html:
+        initiative_completions = collect_initiative_completions(
+            cycle_start,
+            cycle_end,
+            last_cycle_headlines,
+            projected_headlines,
+            all_initiatives,
+        )
+        html_content = build_html_email(
+            cycle_start,
+            cycle_end,
+            last_cycle_headlines,
+            projected_headlines,
+            initiative_completions,
+            last_cycle_headlines.get("todoist_tasks", []),
+        )
+        if output:
+            output_path = Path(output)
+            output_path.write_text(html_content, encoding="utf-8")
+            logger.info(f"Saved HTML to: {output_path}")
+    else:
+        logger.info(
+            "Skipping initiative-completion HTML and Todoist list "
+            "(Obsidian headline sections only)"
+        )
+
+    if write_obsidian:
+        try:
+            write_cycle_summary_headlines(
+                cycle_end,
+                last_cycle_headlines,
+                projected_headlines,
+                dry_run=dry_run,
+            )
+        except Exception:
+            logger.exception(
+                "Failed to write cycle headlines to Obsidian; "
+                "continuing so email send is not blocked"
+            )
 
     if dry_run:
-        logger.info("Dry run completed — email not sent")
+        logger.info("Dry run completed — email not sent, Obsidian not written")
+        return True
+
+    if not send_email:
+        logger.info("Email send skipped (send_email=False)")
         return True
 
     subject = f"Weekly Cycle Summary ({format_date_range(cycle_start, cycle_end)})"
-    success = send_html_email(subject, html_content)
+    try:
+        success = send_html_email(subject, html_content)
+    except Exception:
+        logger.exception("Failed to send cycle summary email")
+        return False
 
     if success:
         logger.info(f"Email sent: {subject}")
@@ -491,12 +560,12 @@ def main():
     load_dotenv()
 
     parser = argparse.ArgumentParser(
-        description="Send weekly cycle AI summary email to Gmail"
+        description="Weekly cycle AI summary: email and/or Obsidian headline write"
     )
     parser.add_argument(
         "--dry-run",
         action="store_true",
-        help="Generate email but don't send it",
+        help="Generate headlines but don't send email or write to Dropbox",
     )
     parser.add_argument(
         "--output",
@@ -518,6 +587,16 @@ def main():
         action="store_true",
         help="Include all initiatives (not just active ones)",
     )
+    parser.add_argument(
+        "--write-obsidian",
+        action="store_true",
+        help="Write headline sections into the new Weekly Cycle Obsidian note",
+    )
+    parser.add_argument(
+        "--no-email",
+        action="store_true",
+        help="Skip sending the summary email (Obsidian-only / no Gmail required)",
+    )
 
     args = parser.parse_args()
 
@@ -531,6 +610,8 @@ def main():
         dry_run=args.dry_run,
         output=args.output,
         all_initiatives=args.all_initiatives,
+        send_email=not args.no_email,
+        write_obsidian=args.write_obsidian,
     )
 
     if not success and not args.dry_run:

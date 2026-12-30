@@ -48,9 +48,10 @@ def test_scheduled_jobs_not_empty():
 
 
 def test_cycle_summary_job_in_registry():
-    """The cycle summary email job is defined in SCHEDULED_JOBS."""
+    """Tuesday email and Wednesday Obsidian cycle-summary jobs are registered."""
     job_ids = [j["id"] for j in SCHEDULED_JOBS]
     assert "send_cycle_summary_email" in job_ids
+    assert "send_cycle_summary_email_tue" in job_ids
 
 
 def test_linear_digest_job_in_registry():
@@ -235,11 +236,55 @@ def test_jobs_have_next_run_time(client):
 
 
 def test_cycle_summary_runs_on_wednesday(client):
-    """The cycle summary job is scheduled for Wednesday."""
+    """The Obsidian headline job is scheduled for Wednesday 3:30."""
     job = scheduler.get_job("send_cycle_summary_email")
     assert job is not None
-    trigger_str = str(job.trigger)
+    trigger_str = str(job.trigger).lower()
     assert "wed" in trigger_str
+    assert "hour='3'" in trigger_str
+    assert "minute='30'" in trigger_str
+
+
+def test_cycle_summary_email_runs_on_tuesday(client):
+    """The retro email job is scheduled for Tuesday 4:30."""
+    job = scheduler.get_job("send_cycle_summary_email_tue")
+    assert job is not None
+    trigger_str = str(job.trigger).lower()
+    assert "tue" in trigger_str
+    assert "hour='4'" in trigger_str
+    assert "minute='30'" in trigger_str
+
+
+def test_tuesday_cycle_summary_wrapper_is_email_only():
+    """Tuesday job sends email for the current cycle and does not write Obsidian."""
+    job = next(j for j in SCHEDULED_JOBS if j["id"] == "send_cycle_summary_email_tue")
+    with patch(
+        "scripts.send_cycle_summary_email.run_cycle_summary_email",
+        return_value=True,
+    ) as mock_run:
+        job["func"]()
+    mock_run.assert_called_once_with(
+        current=True,
+        all_initiatives=False,
+        send_email=True,
+        write_obsidian=False,
+    )
+
+
+def test_wednesday_cycle_summary_wrapper_is_obsidian_only():
+    """Wednesday job writes Obsidian for the previous cycle and does not email."""
+    job = next(j for j in SCHEDULED_JOBS if j["id"] == "send_cycle_summary_email")
+    with patch(
+        "scripts.send_cycle_summary_email.run_cycle_summary_email",
+        return_value=True,
+    ) as mock_run:
+        job["func"]()
+    mock_run.assert_called_once_with(
+        current=False,
+        all_initiatives=False,
+        send_email=False,
+        write_obsidian=True,
+    )
 
 
 def test_linear_digest_runs_daily_at_7pm_system_timezone(client):
@@ -438,10 +483,11 @@ def test_list_jobs_returns_expected_fields(client):
 
 
 def test_list_jobs_contains_cycle_summary(client):
-    """GET /scheduler/jobs includes the cycle summary job."""
+    """GET /scheduler/jobs includes both cycle summary jobs."""
     response = client.get("/scheduler/jobs")
     job_ids = [j["id"] for j in response.json()["jobs"]]
     assert "send_cycle_summary_email" in job_ids
+    assert "send_cycle_summary_email_tue" in job_ids
 
 
 def test_list_jobs_contains_linear_digest(client):

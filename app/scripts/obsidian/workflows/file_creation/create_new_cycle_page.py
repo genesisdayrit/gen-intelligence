@@ -5,6 +5,25 @@ Creates a numbered weekly cycle file with a Wed-Tue date range in the
 vault's _Cycles/_Weekly-Cycles folder. Auto-increments the cycle number
 and skips creation if a file with the same date range exists.
 
+YAML frontmatter (cycle dates and linked vault properties) is written
+first. The note body is the vault template
+``*_Templates/cycle-templates/weekly-cycle-review-retro-planning-template.md``
+(sibling of ``weekly_cycle_template.md``; lookup uses that exact stem so
+the sibling is never chosen). The ``_Templates`` folder is resolved by
+suffix, so a numbered prefix like ``15_Templates`` matches. The template
+body is appended verbatim underneath the YAML. If a template ever includes
+YAML frontmatter, that block is stripped and ignored (logged) so generated
+properties are not duplicated or overridden.
+
+The live template already includes Review / Retrospective / Cycle
+Planning plus ``### Wednesday -`` … ``### Tuesday -`` day headings (with
+``---`` dividers) and ``### Other Notes and Follow-Up:``. When the
+template loads, those headings are not duplicated from the hardcoded
+fallback. If the templates folder, ``cycle-templates`` subfolder, or
+template file is missing or cannot be downloaded/decoded, logs a warning
+and falls back to the hardcoded Wed–Tue day-heading layout so the note
+is still created.
+
 Scheduled Tuesday 01:30 ``SYSTEM_TZ`` creates next week's cycle (the
 Wednesday after ``now``). ``ensure_weekly_cycle_file`` can also create
 the Wed-Tue note containing a target date when
@@ -22,6 +41,7 @@ from datetime import date, datetime, timedelta
 
 import dropbox
 import pytz
+import yaml
 from dotenv import load_dotenv
 
 from services.dropbox.client import get_dropbox_client as _get_dropbox_client
@@ -46,6 +66,13 @@ WEEKLY_CYCLE_DAY_NAMES = (
 WEEKLY_CYCLE_DAY_HEADINGS = tuple(
     f"### {name} -" for name in WEEKLY_CYCLE_DAY_NAMES
 )
+
+# Vault path pieces — resolved through folder helpers, never concatenated
+# onto DROPBOX_OBSIDIAN_VAULT_PATH. STEM is the exact filename stem so the
+# sibling ``weekly_cycle_template.md`` in the same folder cannot match.
+WEEKLY_CYCLE_TEMPLATES_SUFFIX = "_Templates"
+WEEKLY_CYCLE_TEMPLATE_SUBFOLDER = "cycle-templates"
+WEEKLY_CYCLE_TEMPLATE_STEM = "weekly-cycle-review-retro-planning-template"
 
 
 def _folder_path_display(entry: dropbox.files.FolderMetadata) -> str:
@@ -155,13 +182,191 @@ def _find_existing_cycle_filename(entries: list, date_range: str) -> str | None:
     return None
 
 
-def build_cycle_body() -> str:
-    """Hardcoded day-heading fallback used when no vault template is applied.
+def _safe_list_folder_entries(dbx: dropbox.Dropbox, folder_path: str) -> list:
+    """List folder entries, returning [] (and logging) on Dropbox errors."""
+    try:
+        return _list_folder_entries(dbx, folder_path)
+    except dropbox.exceptions.ApiError as e:
+        logger.warning("Error fetching folder list from %s: %s", folder_path, e)
+        return []
 
-    Writers look up exact lines ``### Wednesday -`` … ``### Tuesday -``.
-    ``---`` separators match the documented Weekly Cycle note shape so
-    completed-task inserts can find the end of a day section.
+
+def _folder_lookup_path(entry: dropbox.files.FolderMetadata) -> str:
+    """Prefer path_lower for template lookups (matches daily-action helpers)."""
+    return entry.path_lower or _folder_path_display(entry)
+
+
+def _find_folder_ending_with(
+    dbx: dropbox.Dropbox, base_path: str, suffix: str
+) -> str | None:
+    """Search for a folder whose name ends with suffix (e.g. ``_Templates``)."""
+    for entry in _safe_list_folder_entries(dbx, base_path):
+        if isinstance(entry, dropbox.files.FolderMetadata) and entry.name.endswith(suffix):
+            return _folder_lookup_path(entry)
+    logger.warning("No folder ending with '%s' found in '%s'.", suffix, base_path)
+    return None
+
+
+def _find_folder_in_path(
+    dbx: dropbox.Dropbox, base_path: str, search_term: str
+) -> str | None:
+    """Search for a folder whose name contains search_term (case-insensitive)."""
+    needle = search_term.lower()
+    for entry in _safe_list_folder_entries(dbx, base_path):
+        if isinstance(entry, dropbox.files.FolderMetadata) and needle in entry.name.lower():
+            return _folder_lookup_path(entry)
+    logger.warning("No folder containing '%s' found in '%s'.", search_term, base_path)
+    return None
+
+
+def _lookup_file_stem_in_folder(
+    dbx: dropbox.Dropbox, folder_path: str, file_stem: str
+) -> tuple[str | None, str | None]:
+    """Find a file whose stem equals ``file_stem`` (case-insensitive).
+
+    Exact stem match only — a contains check on ``weekly`` / ``cycle`` /
+    ``template`` would also hit sibling ``weekly_cycle_template.md``.
     """
+    target = _stem(file_stem).lower()
+    for entry in _safe_list_folder_entries(dbx, folder_path):
+        if not isinstance(entry, dropbox.files.FileMetadata):
+            continue
+        if _stem(entry.name).lower() == target:
+            return entry.path_lower, entry.name
+    logger.warning(
+        "No file with stem '%s' found in '%s'.",
+        file_stem,
+        folder_path,
+    )
+    return None, None
+
+
+def _find_weekly_cycle_template_path(dbx: dropbox.Dropbox, vault_path: str) -> str | None:
+    """Resolve ``*_Templates/cycle-templates/weekly-cycle-review-retro-planning-template.md``."""
+    templates_folder = _find_folder_ending_with(
+        dbx, vault_path, WEEKLY_CYCLE_TEMPLATES_SUFFIX
+    )
+    if not templates_folder:
+        logger.warning(
+            "Weekly Cycle template folder (*%s) not found; using hardcoded fallback body.",
+            WEEKLY_CYCLE_TEMPLATES_SUFFIX,
+        )
+        return None
+
+    cycle_templates_folder = _find_folder_in_path(
+        dbx, templates_folder, WEEKLY_CYCLE_TEMPLATE_SUBFOLDER
+    )
+    if not cycle_templates_folder:
+        logger.warning(
+            "Weekly Cycle template subfolder '%s' not found under %s; "
+            "using hardcoded fallback body.",
+            WEEKLY_CYCLE_TEMPLATE_SUBFOLDER,
+            templates_folder,
+        )
+        return None
+
+    template_path, _name = _lookup_file_stem_in_folder(
+        dbx, cycle_templates_folder, WEEKLY_CYCLE_TEMPLATE_STEM
+    )
+    if not template_path:
+        logger.warning(
+            "Weekly Cycle template '%s' not found in %s; using hardcoded fallback body.",
+            WEEKLY_CYCLE_TEMPLATE_STEM,
+            cycle_templates_folder,
+        )
+        return None
+    return template_path
+
+
+def _load_weekly_cycle_template(dbx: dropbox.Dropbox, vault_path: str) -> str | None:
+    """Download the vault Weekly Cycle template, or None on failure."""
+    template_path = _find_weekly_cycle_template_path(dbx, vault_path)
+    if not template_path:
+        return None
+    try:
+        _, response = dbx.files_download(template_path)
+        raw = response.content.decode("utf-8")
+    except (dropbox.exceptions.ApiError, dropbox.exceptions.HttpError) as e:
+        logger.warning(
+            "Could not download Weekly Cycle template from %s; "
+            "using hardcoded fallback body: %s",
+            template_path,
+            e,
+        )
+        return None
+    except UnicodeDecodeError as e:
+        logger.warning(
+            "Could not decode Weekly Cycle template from %s; "
+            "using hardcoded fallback body: %s",
+            template_path,
+            e,
+        )
+        return None
+    except Exception as e:
+        logger.warning(
+            "Failed reading Weekly Cycle template from %s; "
+            "using hardcoded fallback body: %s",
+            template_path,
+            e,
+        )
+        return None
+
+    logger.info("Using Weekly Cycle template from %s", template_path)
+    return raw
+
+
+def _strip_template_frontmatter(content: str) -> str:
+    """Return the template body, ignoring YAML frontmatter if present.
+
+    The live template is body-only. If frontmatter reappears, strip it and
+    log so generated YAML properties are never duplicated or overridden.
+    A later ``---`` divider in the body is left intact.
+    """
+    if not content.startswith("---"):
+        return content
+
+    lines = content.split("\n")
+    if not lines or lines[0].strip() != "---":
+        return content
+
+    yaml_end_index = -1
+    for i, line in enumerate(lines[1:], 1):
+        if line.strip() == "---":
+            yaml_end_index = i
+            break
+
+    if yaml_end_index == -1:
+        return content
+
+    yaml_block = "\n".join(lines[1:yaml_end_index])
+    try:
+        parsed = yaml.safe_load(yaml_block) if yaml_block.strip() else {}
+    except yaml.YAMLError:
+        return content
+
+    if parsed is None:
+        parsed = {}
+    if not isinstance(parsed, dict):
+        return content
+
+    keys = list(parsed.keys())
+    logger.warning(
+        "Ignoring YAML frontmatter on Weekly Cycle template (%s); "
+        "using generated cycle properties only.",
+        keys,
+    )
+    return "\n".join(lines[yaml_end_index + 1:]).lstrip("\n")
+
+
+def _resolve_weekly_cycle_template_body(template_content: str | None) -> str | None:
+    """Stripped template body, or None so ``build_cycle_content`` uses fallback headings."""
+    if template_content is None:
+        return None
+    return _strip_template_frontmatter(template_content)
+
+
+def _hardcoded_day_heading_body() -> str:
+    """Wed–Tue day headings with ``---`` dividers (writer-compatible fallback)."""
     lines: list[str] = []
     for index, heading in enumerate(WEEKLY_CYCLE_DAY_HEADINGS):
         lines.append(heading)
@@ -180,11 +385,15 @@ def build_cycle_content(
     dbx: dropbox.Dropbox | None = None,
     vault_path: str | None = None,
     weekly_cycle_entries: list | None = None,
+    template_body: str | None = None,
 ) -> str:
-    """Build create-only cycle note: YAML frontmatter plus day-heading body.
+    """Build create-only cycle note: YAML frontmatter, then template or fallback.
 
     Cycle start/end live only in YAML. Linked properties are resolved even
-    when target notes do not exist yet.
+    when target notes do not exist yet. When ``template_body`` is set it is
+    used verbatim under the frontmatter (the live vault template already
+    includes day headings). Otherwise the hardcoded day-heading layout is
+    used. Writers look up exact lines ``### Wednesday -`` … ``### Tuesday -``.
     """
     from scripts.obsidian.workflows.file_updates.update_weekly_cycle_properties import (
         dump_weekly_cycle_frontmatter,
@@ -199,7 +408,8 @@ def build_cycle_content(
         vault_path=vault_path,
         weekly_cycle_entries=weekly_cycle_entries,
     )
-    return dump_weekly_cycle_frontmatter(properties) + "\n" + build_cycle_body()
+    body = template_body if template_body is not None else _hardcoded_day_heading_body()
+    return dump_weekly_cycle_frontmatter(properties) + "\n" + body
 
 
 def ensure_weekly_cycle_file(
@@ -236,6 +446,9 @@ def ensure_weekly_cycle_file(
     new_cycle_number = _fetch_last_cycle_number(entries) + 1
     file_name = cycle_filename(new_cycle_number, date_range)
     upload_path = f"{weekly_cycles_folder_path}/{file_name}"
+    template_body = _resolve_weekly_cycle_template_body(
+        _load_weekly_cycle_template(dbx, vault_path)
+    )
     file_content = build_cycle_content(
         cycle_start,
         cycle_end,
@@ -243,6 +456,7 @@ def ensure_weekly_cycle_file(
         dbx=dbx,
         vault_path=vault_path,
         weekly_cycle_entries=entries,
+        template_body=template_body,
     )
     created = create_or_defer(
         dbx,

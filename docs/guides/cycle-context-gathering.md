@@ -227,16 +227,27 @@ python -m scripts.send_cycle_summary_email --all-initiatives
 
 # With debug logging
 python -m scripts.send_cycle_summary_email --debug
+
+# Wednesday job equivalent: write headlines into the new Weekly Cycle note, no email
+python -m scripts.send_cycle_summary_email --write-obsidian --no-email
 ```
 
 **Note**: The `--all-initiatives` flag removes the "Active" status filter, including all non-archived initiatives in the report. Initiatives with no cycle activity will still be excluded from the output.
 
-**Automated schedule**: The email is sent automatically via an in-app cron job configured in `app/scheduler.py`. It runs every **Wednesday at 3:30 AM** (in the `SYSTEM_TIMEZONE`, defaulting to `America/Los_Angeles`). This is intentionally after the 3:00 AM day-rollover buffer, so the previous cycle (Wednesday–Tuesday) is fully closed before the summary is generated. The job sends the **previous** cycle summary (`current=False`, `all_initiatives=False`).
+**Automated schedule**: Two APScheduler jobs in `app/scheduler.py` (hours in `SYSTEM_TIMEZONE`):
 
-The scheduler uses APScheduler's `BackgroundScheduler` running inside the FastAPI process. It includes a 1-hour misfire grace time — if the server is down at 3:30 AM, the job will still fire once the server comes back up within that window. You can also trigger it manually via the API:
+| Job id | When | What |
+|---|---|---|
+| `send_cycle_summary_email_tue` | Tuesday 4:30 AM | **Email only** for the current Wed–Tue cycle (`current=True`, `send_email=True`, `write_obsidian=False`). Genesis's Tuesday retro. |
+| `send_cycle_summary_email` | Wednesday 3:30 AM | **Obsidian only** (`current=False`, `send_email=False`, `write_obsidian=True`). After the 3:00 AM day-rollover buffer, the previous Wed–Tue cycle is closed; its headlines are written into the **new** Weekly Cycle note (`cycle_end + 1 day`). No Gmail credentials required. |
+
+The scheduler uses APScheduler's `BackgroundScheduler` running inside the FastAPI process. It includes a 1-hour misfire grace time — if the server is down at the scheduled minute, the job will still fire once the server comes back up within that window. You can also trigger either job manually via the API:
 
 ```bash
-# Trigger the job immediately
+# Tuesday email (current cycle)
+curl -X POST http://localhost:8000/scheduler/jobs/send_cycle_summary_email_tue/run
+
+# Wednesday Obsidian write (previous cycle → new note)
 curl -X POST http://localhost:8000/scheduler/jobs/send_cycle_summary_email/run
 ```
 
@@ -621,7 +632,8 @@ SYSTEM_TIMEZONE=US/Pacific
 | `app/tests/test_todoist_cycle_completions.py` | Todoist completed tasks |
 | `app/tests/generate_latest_headlines.py` | Generate headlines from past cycle data |
 | `app/scripts/generate_next_cycle_headlines.py` | Generate projected headlines for next cycle |
-| `app/scripts/send_cycle_summary_email.py` | Generate and send weekly cycle summary email |
+| `app/scripts/send_cycle_summary_email.py` | Generate and send weekly cycle summary email; optional Obsidian headline write |
+| `app/services/obsidian/write_cycle_summary_headlines.py` | Rev-safe write of last-cycle / projected headlines into the new Weekly Cycle note |
 | `app/scripts/linear/sync_utils.py` | Linear API utilities |
 | `app/services/obsidian/utils/date_helpers.py` | Date/cycle utilities |
 | `docs/linear-api.md` | Linear API reference |
