@@ -81,11 +81,23 @@ def test_day_headings_match_weekly_cycle_writer_search():
         assert heading.strip() == heading
 
 
+def _frontmatter_and_body(content: str) -> tuple[str, str]:
+    assert content.startswith("---\n")
+    _fence, rest = content.split("---\n", 1)
+    yaml_block, body = rest.split("\n---\n", 1)
+    return yaml_block, body
+
+
 def test_build_cycle_content_includes_dates_and_writer_headings():
     start, end = mod.cycle_bounds_for_date(datetime(2026, 10, 28))
-    content = mod.build_cycle_content(start, end)
-    assert content.startswith("Cycle Start Date: 2026-10-28\nCycle End Date: 2026-11-03\n")
-    lines = [line.strip() for line in content.splitlines()]
+    content = mod.build_cycle_content(start, end, cycle_number=151)
+    assert content.startswith("---\n")
+    yaml_block, body = _frontmatter_and_body(content)
+    assert "Cycle Start Date: 2026-10-28" in yaml_block
+    assert "Cycle End Date: 2026-11-03" in yaml_block
+    assert "Cycle Start Date:" not in body
+    assert "Cycle End Date:" not in body
+    lines = [line.strip() for line in body.splitlines()]
     for heading in mod.WEEKLY_CYCLE_DAY_HEADINGS:
         assert heading in lines
         assert f"Could not find day section '{heading}'" not in content
@@ -162,10 +174,20 @@ def test_create_new_cycle_page_tuesday_creates_cycle_151_with_headings():
     assert not kwargs["mode"].is_overwrite()
     assert kwargs["autorename"] is False
     uploaded = args[0].decode("utf-8")
-    assert "Cycle Start Date: 2026-10-28" in uploaded
-    assert "Cycle End Date: 2026-11-03" in uploaded
+    yaml_block, body = _frontmatter_and_body(uploaded)
+    assert "Cycle Start Date: 2026-10-28" in yaml_block
+    assert "Cycle End Date: 2026-11-03" in yaml_block
+    assert "Cycle Start Date:" not in body
+    assert "Previous Cycle:" in yaml_block
+    assert '[[Cycle 150 (Oct. 21 - Oct. 27, 2026)]]' in yaml_block
+    assert '[[Cycle 152 (Nov. 04 - Nov. 10, 2026)]]' in yaml_block
+    assert "Weekly Map 2026-11-01" in yaml_block
+    assert "Weekly Health Review 151 (Oct. 28 - Nov. 03, 2026)" in yaml_block
+    assert "[[Oct 28, 2026]]" in yaml_block
+    assert "[[Nov 3, 2026]]" in yaml_block
     for heading in mod.WEEKLY_CYCLE_DAY_HEADINGS:
         assert heading in uploaded.splitlines()
+        assert heading in body.splitlines()
 
 
 def test_create_new_cycle_page_skips_when_date_range_exists_case_insensitive():
@@ -194,5 +216,8 @@ def test_ensure_weekly_cycle_file_uses_target_date_not_next_wednesday():
     assert args[1] == CYCLE_151_PATH
     assert kwargs["mode"].is_add()
     uploaded = args[0].decode("utf-8")
+    assert uploaded.startswith("---\n")
     assert "### Wednesday -" in uploaded
     assert "### Tuesday -" in uploaded
+    _yaml_block, body = _frontmatter_and_body(uploaded)
+    assert body.lstrip("\n").startswith("### Wednesday -")

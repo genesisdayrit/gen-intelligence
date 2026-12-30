@@ -155,18 +155,14 @@ def _find_existing_cycle_filename(entries: list, date_range: str) -> str | None:
     return None
 
 
-def build_cycle_content(cycle_start: datetime, cycle_end: datetime) -> str:
-    """Build create-only cycle note body plus Weekly Cycle day headings.
+def build_cycle_body() -> str:
+    """Hardcoded day-heading fallback used when no vault template is applied.
 
     Writers look up exact lines ``### Wednesday -`` … ``### Tuesday -``.
     ``---`` separators match the documented Weekly Cycle note shape so
     completed-task inserts can find the end of a day section.
     """
-    lines = [
-        f"Cycle Start Date: {cycle_start.strftime('%Y-%m-%d')}",
-        f"Cycle End Date: {cycle_end.strftime('%Y-%m-%d')}",
-        "",
-    ]
+    lines: list[str] = []
     for index, heading in enumerate(WEEKLY_CYCLE_DAY_HEADINGS):
         lines.append(heading)
         lines.append("")
@@ -174,6 +170,36 @@ def build_cycle_content(cycle_start: datetime, cycle_end: datetime) -> str:
             lines.append("---")
             lines.append("")
     return "\n".join(lines)
+
+
+def build_cycle_content(
+    cycle_start: datetime,
+    cycle_end: datetime,
+    cycle_number: int,
+    *,
+    dbx: dropbox.Dropbox | None = None,
+    vault_path: str | None = None,
+    weekly_cycle_entries: list | None = None,
+) -> str:
+    """Build create-only cycle note: YAML frontmatter plus day-heading body.
+
+    Cycle start/end live only in YAML. Linked properties are resolved even
+    when target notes do not exist yet.
+    """
+    from scripts.obsidian.workflows.file_updates.update_weekly_cycle_properties import (
+        dump_weekly_cycle_frontmatter,
+        resolve_weekly_cycle_properties,
+    )
+
+    properties = resolve_weekly_cycle_properties(
+        cycle_start,
+        cycle_end,
+        cycle_number,
+        dbx=dbx,
+        vault_path=vault_path,
+        weekly_cycle_entries=weekly_cycle_entries,
+    )
+    return dump_weekly_cycle_frontmatter(properties) + "\n" + build_cycle_body()
 
 
 def ensure_weekly_cycle_file(
@@ -210,7 +236,14 @@ def ensure_weekly_cycle_file(
     new_cycle_number = _fetch_last_cycle_number(entries) + 1
     file_name = cycle_filename(new_cycle_number, date_range)
     upload_path = f"{weekly_cycles_folder_path}/{file_name}"
-    file_content = build_cycle_content(cycle_start, cycle_end)
+    file_content = build_cycle_content(
+        cycle_start,
+        cycle_end,
+        new_cycle_number,
+        dbx=dbx,
+        vault_path=vault_path,
+        weekly_cycle_entries=entries,
+    )
     created = create_or_defer(
         dbx,
         upload_path,
