@@ -146,6 +146,7 @@ def _shared_patches(mock_dbx, **web):
         "title": web.get("title", "My Article"),
         "author": web.get("author"),
         "body_text": web.get("body_text"),
+        "substack_authors": web.get("substack_authors"),
     }
     return [
         patch("services.obsidian.add_shared_link._get_dropbox_client", return_value=mock_dbx),
