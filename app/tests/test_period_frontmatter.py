@@ -39,6 +39,8 @@ _Long-Cycle:
   - "[[6-Week Cycle 18 (2026.12.26 - 2027.02.05)]]"
 Weekly Map:
   - "[[Weekly Map 2027-01-03]]"
+Newsletter:
+  - "[[Weekly Newsletter Jan. 03, 2027]]"
 Journals:
   - "[[Dec 30, 2026]]"
   - "[[Dec 31, 2026]]"
@@ -66,6 +68,8 @@ _Long-Cycle:
 _Weekly Health Reviews:
   - "[[Weekly Health Review 159 (Dec. 23 - Dec. 29, 2026)]]"
   - "[[Weekly Health Review 160 (Dec. 30 - Jan. 05, 2027)]]"
+Newsletter:
+  - "[[Weekly Newsletter Jan. 03, 2027]]"
 Journals:
   - "[[Dec 28, 2026]]"
   - "[[Dec 29, 2026]]"
@@ -208,6 +212,11 @@ def test_long_cycle_predicts_all_overlapping_weekly_cycles_from_anchor():
     assert maps[0] == "[[Weekly Map 2026-12-27]]"
     assert maps[-1] == "[[Weekly Map 2027-02-07]]"
     assert len(maps) == 7
+    newsletters = props["_Newsletters"]
+    assert newsletters[0] == "[[Weekly Newsletter Dec. 27, 2026]]"
+    assert newsletters[-1] == "[[Weekly Newsletter Jan. 31, 2027]]"
+    assert "[[Weekly Newsletter Feb. 07, 2027]]" not in newsletters
+    assert len(newsletters) == 6
 
 
 def test_cooling_period_predicts_adjacent_six_week_cycles():
@@ -229,6 +238,10 @@ def test_cooling_period_predicts_adjacent_six_week_cycles():
     assert "[[Cycle 157 (Dec. 09 - Dec. 15, 2026)]]" in cycles
     assert "[[Cycle 158 (Dec. 16 - Dec. 22, 2026)]]" in cycles
     assert "[[Cycle 159 (Dec. 23 - Dec. 29, 2026)]]" in cycles
+    assert props["_Newsletters"] == [
+        "[[Weekly Newsletter Dec. 13, 2026]]",
+        "[[Weekly Newsletter Dec. 20, 2026]]",
+    ]
 
 
 def test_prefers_on_disk_filename_casing_over_predicted_stem():
@@ -247,6 +260,26 @@ def test_prefers_existing_weekly_map_filename_when_present():
     )
     props = mod.build_weekly_map_properties(MAP_START, MAP_END, index)
     assert props["Previous Weekly Map"] == ["[[Weekly Map 2026-12-27]]"]
+
+
+def test_period_notes_link_newsletter_from_on_disk_or_standard_stem():
+    """Cycle / health-review / map / long-cycle back-links use the #239 resolver."""
+    index = _index(
+        newsletters=mod.notes_from_filenames(
+            ["Weekly Newsletter Jan 03, 2027.md"]
+        )
+    )
+    hr = mod.build_health_review_properties(HR_START, HR_END, index, number=160)
+    assert hr["Newsletter"] == ["[[Weekly Newsletter Jan 03, 2027]]"]
+    wm = mod.build_weekly_map_properties(MAP_START, MAP_END, index)
+    assert wm["Newsletter"] == ["[[Weekly Newsletter Jan 03, 2027]]"]
+    lc = mod.build_long_cycle_properties(
+        LONG_START, LONG_END, index, kind=mod.KIND_SIX_WEEK, number=18
+    )
+    assert lc["_Newsletters"][0] == "[[Weekly Newsletter Dec. 27, 2026]]"
+    assert lc["_Newsletters"][1] == "[[Weekly Newsletter Jan 03, 2027]]"
+    assert lc["_Newsletters"][2] == "[[Weekly Newsletter Jan. 10, 2027]]"
+    assert len(lc["_Newsletters"]) == 6
 
 
 def test_newsletter_uses_on_disk_health_review_numbers_not_cycle_numbers():
@@ -417,6 +450,7 @@ def test_weekly_map_always_straddles_two_wed_tue_cycles_and_reviews():
         "[[Weekly Health Review 159 (Dec. 23 - Dec. 29, 2026)]]",
         "[[Weekly Health Review 160 (Dec. 30 - Jan. 05, 2027)]]",
     ]
+    assert props["Newsletter"] == ["[[Weekly Newsletter Jan. 03, 2027]]"]
 
 
 def test_weekly_map_straddling_two_long_cycles():
@@ -434,6 +468,7 @@ def test_weekly_map_straddling_two_long_cycles():
         "[[Cycle 158 (Dec. 16 - Dec. 22, 2026)]]",
         "[[Cycle 159 (Dec. 23 - Dec. 29, 2026)]]",
     ]
+    assert props["Newsletter"] == ["[[Weekly Newsletter Dec. 27, 2026]]"]
 
 
 def test_health_review_straddling_two_long_cycles():
@@ -447,6 +482,7 @@ def test_health_review_straddling_two_long_cycles():
     ]
     assert props["_Cycles"] == ["[[Cycle 159 (Dec. 23 - Dec. 29, 2026)]]"]
     assert props["Weekly Map"] == ["[[Weekly Map 2026-12-27]]"]
+    assert props["Newsletter"] == ["[[Weekly Newsletter Dec. 27, 2026]]"]
 
 
 def test_graceful_degradation_on_empty_optional_folders():
@@ -457,11 +493,13 @@ def test_graceful_degradation_on_empty_optional_folders():
     assert hr["Previous Health Review"] == [
         "[[Weekly Health Review 159 (Dec. 23 - Dec. 29, 2026)]]"
     ]
+    assert hr["Newsletter"] == ["[[Weekly Newsletter Jan. 03, 2027]]"]
     wm = mod.build_weekly_map_properties(MAP_START, MAP_END, empty)
     assert wm["_Cycles"] == []
     assert wm["_Weekly Health Reviews"] == []
     assert wm["_Long-Cycle"] == []
     assert wm["Previous Weekly Map"] == ["[[Weekly Map 2026-12-27]]"]
+    assert wm["Newsletter"] == ["[[Weekly Newsletter Jan. 03, 2027]]"]
     nl = mod.build_newsletter_properties(MAP_START, MAP_END, empty)
     assert nl["_Cycles"] == []
     assert nl["_Weekly Health Reviews"] == []
@@ -476,6 +514,8 @@ def test_graceful_degradation_on_empty_optional_folders():
     assert lc["Previous Long Cycle"] == [
         "[[2-Week Cooling Period 17 (2026.12.12 - 2026.12.25)]]"
     ]
+    assert lc["_Newsletters"][0] == "[[Weekly Newsletter Dec. 27, 2026]]"
+    assert len(lc["_Newsletters"]) == 6
 
 
 def test_legacy_health_review_date_lines_stripped_from_body():

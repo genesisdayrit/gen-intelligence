@@ -151,6 +151,7 @@ def test_create_health_review_tuesday_writes_yaml_without_plain_text_dates():
     assert loaded["_Long-Cycle"] == [
         "[[6-Week Cycle 18 (2026.12.26 - 2027.02.05)]]"
     ]
+    assert loaded["Newsletter"] == ["[[Weekly Newsletter Jan. 03, 2027]]"]
 
 
 def test_create_health_review_skips_when_date_range_exists():
