@@ -2,10 +2,12 @@
 """Rev-safe YAML frontmatter updater for period notes.
 
 Rewrites structured vault-link frontmatter on an existing Weekly Health
-Review, Weekly Map, or Long-Cycle note. Prefers on-disk filenames and
-predicts deterministic wikilinks when targets are not created yet.
-Preserves extra user-added YAML keys and body content. Health reviews
-also strip legacy plain-text ``Start Date:`` / ``End Date:`` lines.
+Review, Weekly Map, Newsletter, or Long-Cycle note. Prefers on-disk
+filenames and predicts deterministic wikilinks when targets are not
+created yet. Preserves extra user-added YAML keys and body content.
+Health reviews also strip legacy plain-text ``Start Date:`` / ``End Date:``
+lines. Newsletters with no frontmatter (including empty files) get a
+block prepended; the body is left alone.
 
 Usage:
     python -m scripts.obsidian.workflows.file_updates.update_period_note_properties \\
@@ -14,6 +16,8 @@ Usage:
         --type weekly-map --date 2027-01-03 --dry-run
     python -m scripts.obsidian.workflows.file_updates.update_period_note_properties \\
         --type long-cycle --date 2026-12-26
+    python -m scripts.obsidian.workflows.file_updates.update_period_note_properties \\
+        --type newsletter --date 2027-01-03 --dry-run
 """
 
 from __future__ import annotations
@@ -33,6 +37,7 @@ from services.obsidian.utils.period_frontmatter import (
     VaultPeriodIndex,
     apply_health_review_update,
     apply_long_cycle_update,
+    apply_newsletter_update,
     apply_weekly_map_update,
     load_vault_period_index,
     mon_sun_bounds,
@@ -46,7 +51,13 @@ logger = logging.getLogger(__name__)
 TYPE_HEALTH_REVIEW = "health-review"
 TYPE_WEEKLY_MAP = "weekly-map"
 TYPE_LONG_CYCLE = "long-cycle"
-NOTE_TYPES = (TYPE_HEALTH_REVIEW, TYPE_WEEKLY_MAP, TYPE_LONG_CYCLE)
+TYPE_NEWSLETTER = "newsletter"
+NOTE_TYPES = (
+    TYPE_HEALTH_REVIEW,
+    TYPE_WEEKLY_MAP,
+    TYPE_LONG_CYCLE,
+    TYPE_NEWSLETTER,
+)
 
 
 def _parse_iso_date(value: str) -> date:
@@ -64,10 +75,13 @@ def resolve_target_note(
     if note_type == TYPE_LONG_CYCLE:
         return note_containing(index.long_cycles, target)
     monday, sunday = mon_sun_bounds(target)
-    for note in index.weekly_maps:
+    collection = (
+        index.newsletters if note_type == TYPE_NEWSLETTER else index.weekly_maps
+    )
+    for note in collection:
         if note.start == monday and note.end == sunday:
             return note
-    return note_containing(index.weekly_maps, target)
+    return note_containing(collection, target)
 
 
 def _apply_for_type(note_type: str):
@@ -75,6 +89,8 @@ def _apply_for_type(note_type: str):
         return apply_health_review_update
     if note_type == TYPE_WEEKLY_MAP:
         return apply_weekly_map_update
+    if note_type == TYPE_NEWSLETTER:
+        return apply_newsletter_update
     return apply_long_cycle_update
 
 
@@ -166,7 +182,7 @@ def update_period_note_properties(
 
 def main() -> None:
     parser = argparse.ArgumentParser(
-        description="Update YAML frontmatter on a Weekly Health Review, Weekly Map, or Long-Cycle note"
+        description="Update YAML frontmatter on a Weekly Health Review, Weekly Map, Newsletter, or Long-Cycle note"
     )
     parser.add_argument(
         "--type",
@@ -177,7 +193,7 @@ def main() -> None:
     parser.add_argument(
         "--date",
         required=True,
-        help="YYYY-MM-DD contained in the target note (Wed–Tue, Mon–Sun, or long-cycle range)",
+        help="YYYY-MM-DD contained in the target note (Wed–Tue, Mon–Sun newsletter/map, or long-cycle range)",
     )
     parser.add_argument(
         "--dry-run",
