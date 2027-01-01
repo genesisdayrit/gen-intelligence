@@ -249,6 +249,68 @@ def test_prefers_existing_weekly_map_filename_when_present():
     assert props["Previous Weekly Map"] == ["[[Weekly Map 2026-12-27]]"]
 
 
+def test_newsletter_uses_on_disk_health_review_numbers_not_cycle_numbers():
+    """Vault health reviews run ~6 below cycle numbers because of historical gaps.
+
+    Cycle 160 (Dec. 30 - Jan. 05, 2027) pairs with Weekly Health Review 154
+    for the same Wed–Tue range. Newsletter links must use the on-disk
+    filename matched by date range, not the cycle number.
+    """
+    index = _index(
+        weekly_cycles=mod.notes_from_filenames(
+            [
+                "Cycle 159 (Dec. 23 - Dec. 29, 2026).md",
+                "Cycle 160 (Dec. 30 - Jan. 05, 2027).md",
+            ]
+        ),
+        health_reviews=mod.notes_from_filenames(
+            [
+                "Weekly Health Review 153 (Dec. 23 - Dec. 29, 2026).md",
+                "Weekly Health Review 154 (Dec. 30 - Jan. 05, 2027).md",
+            ]
+        ),
+        long_cycles=mod.notes_from_filenames(
+            ["6-Week Cycle 18 (2026.12.26 - 2027.02.05).md"]
+        ),
+    )
+    props = mod.build_newsletter_properties(MAP_START, MAP_END, index)
+    assert props["_Cycles"] == [
+        "[[Cycle 159 (Dec. 23 - Dec. 29, 2026)]]",
+        "[[Cycle 160 (Dec. 30 - Jan. 05, 2027)]]",
+    ]
+    assert props["_Weekly Health Reviews"] == [
+        "[[Weekly Health Review 153 (Dec. 23 - Dec. 29, 2026)]]",
+        "[[Weekly Health Review 154 (Dec. 30 - Jan. 05, 2027)]]",
+    ]
+    assert props["_Long-Cycle"] == [
+        "[[6-Week Cycle 18 (2026.12.26 - 2027.02.05)]]"
+    ]
+    reviews = " ".join(props["_Weekly Health Reviews"])
+    assert "Health Review 159" not in reviews
+    assert "Health Review 160" not in reviews
+
+
+def test_newsletter_health_review_fallback_from_latest_file_not_cycle_number():
+    """Missing health-review weeks predict from the latest HR file, not Cycle N."""
+    index = _index(
+        weekly_cycles=mod.notes_from_filenames(
+            [
+                "Cycle 159 (Dec. 23 - Dec. 29, 2026).md",
+                "Cycle 160 (Dec. 30 - Jan. 05, 2027).md",
+            ]
+        ),
+        health_reviews=mod.notes_from_filenames(
+            ["Weekly Health Review 153 (Dec. 23 - Dec. 29, 2026).md"]
+        ),
+    )
+    props = mod.build_newsletter_properties(MAP_START, MAP_END, index)
+    assert props["_Weekly Health Reviews"] == [
+        "[[Weekly Health Review 153 (Dec. 23 - Dec. 29, 2026)]]",
+        "[[Weekly Health Review 154 (Dec. 30 - Jan. 05, 2027)]]",
+    ]
+    assert "Health Review 160" not in " ".join(props["_Weekly Health Reviews"])
+
+
 def test_newsletter_prefers_on_disk_legacy_adjacent_filenames():
     index = _index(
         newsletters=mod.notes_from_filenames(
