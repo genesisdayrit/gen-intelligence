@@ -41,6 +41,7 @@ HEALTH_REVIEW_KEYS = (
     "_Cycles",
     "_Long-Cycle",
     "Weekly Map",
+    "Newsletter",
     "Journals",
 )
 
@@ -52,6 +53,7 @@ WEEKLY_MAP_KEYS = (
     "_Cycles",
     "_Long-Cycle",
     "_Weekly Health Reviews",
+    "Newsletter",
     "Journals",
 )
 
@@ -63,6 +65,7 @@ LONG_CYCLE_KEYS = (
     "_Cycles",
     "Weekly Map",
     "_Weekly Health Reviews",
+    "_Newsletters",
 )
 
 NEWSLETTER_KEYS = (
@@ -549,6 +552,31 @@ def overlapping_long_cycle_stems(start: date, end: date, index: VaultPeriodIndex
     return [note.stem for note in overlapping_notes(index.long_cycles, start, end)]
 
 
+def iter_sundays_in_range(start: date, end: date) -> list[date]:
+    """Sundays with ``start <= sunday <= end`` (inclusive)."""
+    days_until_sunday = (6 - start.weekday()) % 7
+    sunday = start + timedelta(days=days_until_sunday)
+    sundays: list[date] = []
+    while sunday <= end:
+        sundays.append(sunday)
+        sunday += timedelta(days=7)
+    return sundays
+
+
+def overlapping_newsletter_stems(
+    start: date, end: date, index: VaultPeriodIndex
+) -> list[str]:
+    """Newsletter stems whose Sunday falls in ``[start, end]``.
+
+    Prefers an on-disk (including legacy) filename for that Sunday; otherwise
+    the standard ``Weekly Newsletter {Mon. DD, YYYY}`` stem.
+    """
+    return [
+        predict_newsletter_stem(index.newsletters, sunday)
+        for sunday in iter_sundays_in_range(start, end)
+    ]
+
+
 def default_adjacent_long_cycle(
     kind: str,
     number: int,
@@ -831,6 +859,7 @@ def build_health_review_properties(
         "_Cycles": wikilink_list([cycle]),
         "_Long-Cycle": wikilink_list(overlapping_long_cycle_stems(start, end, index)),
         "Weekly Map": wikilink_list([weekly_map]),
+        "Newsletter": wikilink_list(overlapping_newsletter_stems(start, end, index)),
         "Journals": wikilink_list(journal_stems(start, end)),
     }
 
@@ -852,6 +881,7 @@ def build_weekly_map_properties(
         "_Weekly Health Reviews": wikilink_list(
             overlapping_health_review_stems(start, end, index)
         ),
+        "Newsletter": wikilink_list(overlapping_newsletter_stems(start, end, index)),
         "Journals": wikilink_list(journal_stems(start, end)),
     }
 
@@ -876,6 +906,7 @@ def build_long_cycle_properties(
         "_Weekly Health Reviews": wikilink_list(
             overlapping_health_review_stems(start, end, index)
         ),
+        "_Newsletters": wikilink_list(overlapping_newsletter_stems(start, end, index)),
     }
 
 

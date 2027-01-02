@@ -47,6 +47,7 @@ SIX_WEEK = "/obsidian/personal/04_Cycles/_6-Week-Cycles"
 WEEKLY = "/obsidian/personal/02_Weekly"
 WEEKLY_MAPS = "/obsidian/personal/02_Weekly/_Weekly-Maps"
 HEALTH = "/obsidian/personal/02_Weekly/_Weekly-Health-Review"
+NEWSLETTERS = "/obsidian/personal/02_Weekly/_Newsletters"
 
 CYCLE_160 = "Cycle 160 (Dec. 30 - Jan. 05, 2027).md"
 CYCLE_160_PATH = f"{WEEKLY_CYCLES}/{CYCLE_160}"
@@ -72,6 +73,8 @@ _Long-Cycle:
   - "[[6-Week Cycle 18 (2026.12.26 - 2027.02.05)]]"
 Weekly Map:
   - "[[Weekly Map 2027-01-03]]"
+Newsletter:
+  - "[[Weekly Newsletter Jan. 03, 2027]]"
 _Weekly Health Reviews:
   - "[[Weekly Health Review 160 (Dec. 30 - Jan. 05, 2027)]]"
 Journals:
@@ -158,6 +161,7 @@ def _listings(
     long_cycle_files=None,
     map_files=None,
     health_files=None,
+    newsletter_files=None,
     include_weekly=True,
     include_six_week=True,
 ):
@@ -169,6 +173,7 @@ def _listings(
         _file(LONG_CYCLE_18, f"{SIX_WEEK}/{LONG_CYCLE_18}"),
     ]
     map_files = map_files if map_files is not None else []
+    newsletter_files = newsletter_files if newsletter_files is not None else []
     health_files = health_files if health_files is not None else [
         _file(HEALTH_159, f"{HEALTH}/{HEALTH_159}"),
     ]
@@ -181,6 +186,7 @@ def _listings(
     weekly_folders = [
         _folder("_Weekly-Maps", WEEKLY_MAPS),
         _folder("_Weekly-Health-Review", HEALTH),
+        _folder("_Newsletters", NEWSLETTERS),
     ]
     mapping = {
         VAULT: vault_folders,
@@ -190,6 +196,7 @@ def _listings(
         WEEKLY: weekly_folders,
         WEEKLY_MAPS: map_files,
         HEALTH: health_files,
+        NEWSLETTERS: newsletter_files,
     }
     return {key.lower(): value for key, value in mapping.items()} | mapping
 
@@ -253,12 +260,14 @@ def test_deterministic_links_when_targets_do_not_exist():
     assert 'Previous Cycle:\n  - "[[Cycle 159 (Dec. 23 - Dec. 29, 2026)]]"' in dumped
     assert 'Next Cycle:\n  - "[[Cycle 161 (Jan. 06 - Jan. 12, 2027)]]"' in dumped
     assert 'Weekly Map:\n  - "[[Weekly Map 2027-01-03]]"' in dumped
+    assert 'Newsletter:\n  - "[[Weekly Newsletter Jan. 03, 2027]]"' in dumped
     assert (
         '_Weekly Health Reviews:\n  - "[[Weekly Health Review 160 '
         '(Dec. 30 - Jan. 05, 2027)]]"'
     ) in dumped
     assert "_Long-Cycle:" not in dumped
     assert "[[Dec 30, 2026]]" in dumped
+    assert properties["Newsletter"] == ["[[Weekly Newsletter Jan. 03, 2027]]"]
     assert "[[Jan 5, 2027]]" in dumped
 
 
@@ -309,9 +318,28 @@ def test_prefers_existing_filenames_over_deterministic_stems():
         "[[CYCLE 161 (Jan. 06 - Jan. 12, 2027)]]"
     ]
     assert properties["Weekly Map"] == ["[[weekly map 2027-01-03]]"]
+    assert properties["Newsletter"] == ["[[Weekly Newsletter Jan. 03, 2027]]"]
     assert properties["_Weekly Health Reviews"] == [
         "[[weekly health review 160 (dec. 30 - jan. 05, 2027)]]"
     ]
+
+
+def test_prefers_existing_legacy_newsletter_filename():
+    listings = _listings(
+        newsletter_files=[
+            _file(
+                "Weekly Newsletter Jan 03, 2027.md",
+                f"{NEWSLETTERS}/Weekly Newsletter Jan 03, 2027.md",
+            )
+        ]
+    )
+    mock_dbx = _mock_dbx(listings)
+    start, end = _cycle_160_bounds()
+    properties = mod.resolve_weekly_cycle_properties(
+        start, end, 160, dbx=mock_dbx, vault_path=VAULT,
+        weekly_cycle_entries=listings[WEEKLY_CYCLES],
+    )
+    assert properties["Newsletter"] == ["[[Weekly Newsletter Jan 03, 2027]]"]
 
 
 def test_health_review_predicts_max_plus_one_when_missing():
@@ -372,6 +400,7 @@ def test_long_cycle_lookup_failure_does_not_raise():
     )
     assert "_Long-Cycle" not in properties
     assert properties["Weekly Map"] == ["[[Weekly Map 2027-01-03]]"]
+    assert properties["Newsletter"] == ["[[Weekly Newsletter Jan. 03, 2027]]"]
     assert properties["Journals"][0] == "[[Dec 30, 2026]]"
 
 
@@ -385,6 +414,7 @@ def test_missing_optional_folders_still_emit_deterministic_links():
     )
     assert "_Long-Cycle" not in properties
     assert properties["Weekly Map"] == ["[[Weekly Map 2027-01-03]]"]
+    assert properties["Newsletter"] == ["[[Weekly Newsletter Jan. 03, 2027]]"]
     assert properties["_Weekly Health Reviews"] == [
         "[[Weekly Health Review 160 (Dec. 30 - Jan. 05, 2027)]]"
     ]

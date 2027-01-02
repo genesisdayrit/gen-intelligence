@@ -53,6 +53,7 @@ MANAGED_PROPERTY_KEYS = (
     "Next Cycle",
     "_Long-Cycle",
     "Weekly Map",
+    "Newsletter",
     "_Weekly Health Reviews",
     "Journals",
 )
@@ -245,6 +246,44 @@ def _resolve_weekly_map_stem(
     return found or deterministic_stem
 
 
+def _resolve_newsletter_stems(
+    dbx: dropbox.Dropbox | None,
+    vault_path: str | None,
+    cycle_start: date,
+    cycle_end: date,
+) -> list[str]:
+    """Newsletter whose Sunday falls in this Wed–Tue range.
+
+    Prefers an on-disk (including legacy) filename; otherwise the standard
+    ``Weekly Newsletter {Mon. DD, YYYY}`` stem from period_frontmatter.
+    """
+    from services.obsidian.utils.period_frontmatter import (
+        VaultPeriodIndex,
+        overlapping_newsletter_stems,
+        parse_newsletter_filename,
+    )
+
+    notes = []
+    if dbx is not None and vault_path:
+        weekly_folder = _find_folder_ending_with(dbx, vault_path, "_Weekly")
+        newsletters_folder = (
+            _find_folder_ending_with(dbx, weekly_folder, "_Newsletters")
+            if weekly_folder
+            else None
+        )
+        if newsletters_folder:
+            for entry in _list_folder_entries_safe(dbx, newsletters_folder):
+                if not isinstance(entry, dropbox.files.FileMetadata):
+                    continue
+                parsed = parse_newsletter_filename(entry.name)
+                if parsed is None:
+                    continue
+                notes.append(parsed)
+    return overlapping_newsletter_stems(
+        cycle_start, cycle_end, VaultPeriodIndex(newsletters=notes)
+    )
+
+
 def _resolve_health_review_stem(
     dbx: dropbox.Dropbox | None,
     vault_path: str | None,
@@ -295,9 +334,10 @@ def resolve_weekly_cycle_properties(
 ) -> dict:
     """Build managed Weekly Cycle YAML properties.
 
-    Adjacent-cycle, Weekly Map, and health-review links are emitted even when
-    those files do not exist yet. ``_Long-Cycle`` is omitted when lookup fails
-    or no overlapping long-cycle / cooling-period files are found.
+    Adjacent-cycle, Weekly Map, Newsletter, and health-review links are
+    emitted even when those files do not exist yet. ``_Long-Cycle`` is
+    omitted when lookup fails or no overlapping long-cycle / cooling-period
+    files are found.
     """
     start_dt = _as_datetime(cycle_start)
     end_dt = _as_datetime(cycle_end)
@@ -345,6 +385,11 @@ def resolve_weekly_cycle_properties(
     map_stem = f"Weekly Map {sunday.strftime('%Y-%m-%d')}"
     properties["Weekly Map"] = [
         _wikilink(_resolve_weekly_map_stem(dbx, vault_path, map_stem))
+    ]
+
+    properties["Newsletter"] = [
+        _wikilink(stem)
+        for stem in _resolve_newsletter_stems(dbx, vault_path, start_date, end_date)
     ]
 
     properties["_Weekly Health Reviews"] = [

@@ -169,6 +169,9 @@ def test_create_long_cycle_files_write_yaml_and_use_add_mode():
             ]
             assert loaded["_Cycles"][0] == "[[Cycle 159 (Dec. 23 - Dec. 29, 2026)]]"
             assert "[[Cycle 165 (Feb. 03 - Feb. 09, 2027)]]" in loaded["_Cycles"]
+            assert loaded["_Newsletters"][0] == "[[Weekly Newsletter Dec. 27, 2026]]"
+            assert loaded["_Newsletters"][-1] == "[[Weekly Newsletter Jan. 31, 2027]]"
+            assert len(loaded["_Newsletters"]) == 6
 
     assert any("6-Week Cycle 18" in name for name in names)
 

@@ -168,6 +168,7 @@ def test_create_weekly_map_prepends_yaml_and_strips_template_frontmatter():
         "[[Cycle 159 (Dec. 23 - Dec. 29, 2026)]]",
         "[[Cycle 160 (Dec. 30 - Jan. 05, 2027)]]",
     ]
+    assert loaded["Newsletter"] == ["[[Weekly Newsletter Jan. 03, 2027]]"]
 
 
 def test_create_weekly_map_skips_when_file_exists_case_insensitive():
