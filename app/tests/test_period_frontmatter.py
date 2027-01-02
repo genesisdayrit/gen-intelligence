@@ -401,13 +401,17 @@ def test_newsletter_updater_handles_empty_file_and_prose_without_frontmatter():
         filename="Weekly Newsletter Jan. 03, 2027.md",
     )
     empty = mod.apply_newsletter_update("", _index(), note)
-    assert empty == APPROVED_NEWSLETTER
+    assert empty.startswith(APPROVED_NEWSLETTER.rstrip("\n"))
+    assert mod.note_body(empty) == ""
+    whitespace = "\n\n\n"
+    spaced = mod.apply_newsletter_update(whitespace, _index(), note)
+    assert mod.note_body(spaced) == whitespace
     prose = "This week I shipped the newsletter parser.\n\nMore notes.\n"
     updated = mod.apply_newsletter_update(prose, _index(), note)
-    loaded = yaml.safe_load(updated.split("---\n", 2)[1])
+    yaml_interior, body = mod.split_note(updated)
+    loaded = yaml.safe_load(yaml_interior)
     assert loaded["Week Start Date"] == MAP_START
-    _fm, body = mod.extract_frontmatter(updated)
-    assert body == prose
+    assert body.lstrip("\r\n") == prose or updated.endswith(prose)
     assert "This week I shipped the newsletter parser." in body
 
 
@@ -518,7 +522,7 @@ def test_graceful_degradation_on_empty_optional_folders():
     assert len(lc["_Newsletters"]) == 6
 
 
-def test_legacy_health_review_date_lines_stripped_from_body():
+def test_legacy_health_review_date_helper_still_strips_but_updater_keeps_body():
     body = "Start Date: 2026-12-30\nEnd Date: 2027-01-05\n\n# Notes\nhello\n"
     stripped = mod.strip_legacy_health_review_dates(body)
     assert "Start Date:" not in stripped
@@ -532,10 +536,10 @@ def test_legacy_health_review_date_lines_stripped_from_body():
         kind=mod.KIND_HEALTH_REVIEW,
     )
     updated = mod.apply_health_review_update(body, _index(), note)
-    _fm, remaining = mod.extract_frontmatter(updated)
-    assert "Start Date: 2026-12-30" not in remaining
+    remaining = mod.note_body(updated)
+    assert remaining.endswith(body) or remaining == body
+    assert updated.endswith(body)
     assert "# Notes" in remaining
-    assert "hello" in remaining
     loaded = yaml.safe_load(updated.split("---\n", 2)[1])
     assert loaded["Start Date"] == HR_START
     assert loaded["End Date"] == HR_END

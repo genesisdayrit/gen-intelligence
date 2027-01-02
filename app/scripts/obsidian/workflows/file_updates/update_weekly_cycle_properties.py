@@ -7,8 +7,8 @@ journals) even when those target notes do not exist yet.
 
 Usage:
     python -m scripts.obsidian.workflows.file_updates.update_weekly_cycle_properties
-    python -m scripts.obsidian.workflows.file_updates.update_weekly_cycle_properties --date 2026-12-30
-    python -m scripts.obsidian.workflows.file_updates.update_weekly_cycle_properties --dry-run
+    python -m scripts.obsidian.workflows.file_updates.update_weekly_cycle_properties --date 2026-12-30 --insert-only --dry-run
+    python -m scripts.obsidian.workflows.file_updates.update_weekly_cycle_properties --path "Cycle 4 (Jan. 3 - Jan. 9, 2024).md" --insert-only
 """
 
 from __future__ import annotations
@@ -37,7 +37,19 @@ from scripts.obsidian.workflows.file_updates.update_daily_journal_properties imp
 )
 from services.dropbox.client import get_dropbox_client as _get_dropbox_client
 from services.obsidian.utils.author_yaml import quote_yaml_scalar
-from services.obsidian.utils.dropbox_rev_safe import update_with_retry
+from services.obsidian.utils.dropbox_rev_safe import (
+    is_conflicted_copy_path,
+    update_with_retry,
+)
+from services.obsidian.utils.period_frontmatter import (
+    KIND_CYCLE,
+    KIND_HEALTH_REVIEW,
+    insert_missing_yaml_keys,
+    parse_newsletter_filename,
+    parse_period_filename,
+    predict_numbered_stem,
+    split_note,
+)
 
 load_dotenv()
 
@@ -125,16 +137,44 @@ def _find_folder_ending_with(
     return None
 
 
+def _iter_file_entries(entries: list):
+    for entry in entries:
+        if not isinstance(entry, dropbox.files.FileMetadata):
+            continue
+        if is_conflicted_copy_path(entry.name) or is_conflicted_copy_path(
+            getattr(entry, "path_display", None)
+        ):
+            continue
+        yield entry
+
+
 def _find_stem_containing(entries: list, needle: str) -> str | None:
     """Return the on-disk filename stem if ``needle`` appears in a file name."""
     if not needle:
         return None
     needle_l = needle.lower()
-    for entry in entries:
-        if not isinstance(entry, dropbox.files.FileMetadata):
-            continue
+    for entry in _iter_file_entries(entries):
         if needle_l in entry.name.lower():
             return _stem(entry.name)
+    return None
+
+
+def _notes_from_entries(entries: list, kind: str | None = None) -> list:
+    notes = []
+    for entry in _iter_file_entries(entries):
+        parsed = parse_period_filename(entry.name)
+        if parsed is None:
+            continue
+        if kind is not None and parsed.kind != kind:
+            continue
+        notes.append(parsed)
+    return notes
+
+
+def _find_stem_for_range(entries: list, start: date, end: date, kind: str) -> str | None:
+    for note in _notes_from_entries(entries, kind=kind):
+        if note.start == start and note.end == end:
+            return note.stem
     return None
 
 
@@ -177,6 +217,8 @@ def _last_health_review_number(entries: list) -> int:
     for entry in entries:
         if not isinstance(entry, dropbox.files.FileMetadata):
             continue
+        if is_conflicted_copy_path(entry.name):
+            continue
         if not entry.name.startswith("Weekly Health Review "):
             continue
         try:
@@ -210,15 +252,18 @@ def _resolve_long_cycle_stems(
             logger.warning("Could not find _6-Week-Cycles folder for _Long-Cycle lookup.")
             return []
         matches: list[tuple[date, date, str]] = []
-        for entry in _list_folder_entries_safe(dbx, six_week_folder):
-            if not isinstance(entry, dropbox.files.FileMetadata):
-                continue
-            bounds = _parse_long_cycle_bounds(entry.name)
-            if bounds is None:
-                continue
-            file_start, file_end = bounds
+        for entry in _iter_file_entries(_list_folder_entries_safe(dbx, six_week_folder)):
+            parsed = parse_period_filename(entry.name)
+            if parsed is None:
+                bounds = _parse_long_cycle_bounds(entry.name)
+                if bounds is None:
+                    continue
+                file_start, file_end = bounds
+                stem = _stem(entry.name)
+            else:
+                file_start, file_end, stem = parsed.start, parsed.end, parsed.stem
             if _ranges_overlap(cycle_start, cycle_end, file_start, file_end):
-                matches.append((file_start, file_end, _stem(entry.name)))
+                matches.append((file_start, file_end, stem))
         matches.sort(key=lambda item: (item[0], item[1], item[2]))
         return [stem for _start, _end, stem in matches]
     except Exception as e:
@@ -272,9 +317,9 @@ def _resolve_newsletter_stems(
             else None
         )
         if newsletters_folder:
-            for entry in _list_folder_entries_safe(dbx, newsletters_folder):
-                if not isinstance(entry, dropbox.files.FileMetadata):
-                    continue
+            for entry in _iter_file_entries(
+                _list_folder_entries_safe(dbx, newsletters_folder)
+            ):
                 parsed = parse_newsletter_filename(entry.name)
                 if parsed is None:
                     continue
@@ -287,33 +332,31 @@ def _resolve_newsletter_stems(
 def _resolve_health_review_stem(
     dbx: dropbox.Dropbox | None,
     vault_path: str | None,
-    date_range: str,
+    cycle_start: date,
+    cycle_end: date,
     cycle_number: int,
-) -> str:
-    """Existing health-review stem for ``date_range``, else predicted ``max+1``."""
-    predicted = f"Weekly Health Review {cycle_number} {date_range}"
-    if dbx is None or not vault_path:
-        return predicted
-    weekly_folder = _find_folder_ending_with(dbx, vault_path, "_Weekly")
-    if not weekly_folder:
-        logger.warning(
-            "Could not find _Weekly folder; predicting health review %s.", predicted
+) -> str | None:
+    """On-disk health-review stem for this Wed–Tue range, else pre-creation fallback."""
+    notes = []
+    if dbx is not None and vault_path:
+        weekly_folder = _find_folder_ending_with(dbx, vault_path, "_Weekly")
+        review_folder = (
+            _find_folder_ending_with(dbx, weekly_folder, "_Weekly-Health-Review")
+            if weekly_folder
+            else None
         )
-        return predicted
-    review_folder = _find_folder_ending_with(
-        dbx, weekly_folder, "_Weekly-Health-Review"
+        if review_folder:
+            notes = _notes_from_entries(
+                _list_folder_entries_safe(dbx, review_folder),
+                kind=KIND_HEALTH_REVIEW,
+            )
+    return predict_numbered_stem(
+        notes,
+        kind_prefix=KIND_HEALTH_REVIEW,
+        start=cycle_start,
+        end=cycle_end,
+        fallback_number=cycle_number,
     )
-    if not review_folder:
-        logger.warning(
-            "Could not find _Weekly-Health-Review folder; predicting %s.", predicted
-        )
-        return predicted
-    entries = _list_folder_entries_safe(dbx, review_folder)
-    found = _find_stem_containing(entries, date_range)
-    if found:
-        return found
-    next_number = _last_health_review_number(entries) + 1
-    return f"Weekly Health Review {next_number} {date_range}"
 
 
 def _load_weekly_cycle_entries(
@@ -343,8 +386,6 @@ def resolve_weekly_cycle_properties(
     end_dt = _as_datetime(cycle_end)
     start_date = _as_date(cycle_start)
     end_date = _as_date(cycle_end)
-    date_range = format_cycle_date_range(start_dt, end_dt)
-
     properties: dict = {
         "Cycle Start Date": start_date.isoformat(),
         "Cycle End Date": end_date.isoformat(),
@@ -358,7 +399,12 @@ def resolve_weekly_cycle_properties(
             logger.warning("Could not list weekly cycle files: %s", e)
             entries = []
     entries = entries or []
+    cycle_notes = _notes_from_entries(entries, kind=KIND_CYCLE)
 
+    prev_start = start_date - timedelta(days=7)
+    prev_end = end_date - timedelta(days=7)
+    next_start = start_date + timedelta(days=7)
+    next_end = end_date + timedelta(days=7)
     prev_range = format_cycle_date_range(
         start_dt - timedelta(days=7), end_dt - timedelta(days=7)
     )
@@ -366,13 +412,25 @@ def resolve_weekly_cycle_properties(
         start_dt + timedelta(days=7), end_dt + timedelta(days=7)
     )
 
-    prev_stem = _find_stem_containing(entries, prev_range)
+    prev_stem = predict_numbered_stem(
+        cycle_notes,
+        kind_prefix=KIND_CYCLE,
+        start=prev_start,
+        end=prev_end,
+        fallback_number=cycle_number - 1 if cycle_number > 1 else None,
+    )
     if prev_stem is None and cycle_number > 1:
         prev_stem = f"Cycle {cycle_number - 1} {prev_range}"
     if prev_stem:
         properties["Previous Cycle"] = [_wikilink(prev_stem)]
 
-    next_stem = _find_stem_containing(entries, next_range)
+    next_stem = predict_numbered_stem(
+        cycle_notes,
+        kind_prefix=KIND_CYCLE,
+        start=next_start,
+        end=next_end,
+        fallback_number=cycle_number + 1,
+    )
     if next_stem is None:
         next_stem = f"Cycle {cycle_number + 1} {next_range}"
     properties["Next Cycle"] = [_wikilink(next_stem)]
@@ -392,11 +450,11 @@ def resolve_weekly_cycle_properties(
         for stem in _resolve_newsletter_stems(dbx, vault_path, start_date, end_date)
     ]
 
-    properties["_Weekly Health Reviews"] = [
-        _wikilink(
-            _resolve_health_review_stem(dbx, vault_path, date_range, cycle_number)
-        )
-    ]
+    health_stem = _resolve_health_review_stem(
+        dbx, vault_path, start_date, end_date, cycle_number
+    )
+    if health_stem:
+        properties["_Weekly Health Reviews"] = [_wikilink(health_stem)]
 
     properties["Journals"] = [
         _wikilink(_format_journal_stem(start_dt + timedelta(days=offset)))
@@ -464,42 +522,22 @@ def dump_weekly_cycle_frontmatter(properties: dict) -> str:
     return "\n".join(lines) + "\n"
 
 
-def _starts_with_frontmatter(content: str) -> bool:
-    first = content.lstrip("\ufeff").splitlines()[:1]
-    return bool(first) and first[0].strip() == "---"
-
-
 def extract_yaml_frontmatter(file_content: str) -> tuple[dict | None, str]:
     """Return ``(metadata, remaining_body)``.
 
     ``metadata`` is ``{}`` when the note has no frontmatter. ``None`` means the
     opening fence was present but YAML could not be parsed.
-    Remaining body is everything after the closing fence, including a leading
-    newline when a blank line followed the fence.
+    Remaining body is the exact bytes after the closing fence.
     """
-    content = file_content.lstrip("\ufeff")
-    lines = content.splitlines()
-    if not lines or lines[0].strip() != "---":
+    yaml_interior, body = split_note(file_content)
+    if yaml_interior is None:
         return {}, file_content
-    yaml_lines: list[str] = []
-    content_start: int | None = None
-    for i, line in enumerate(lines[1:], start=1):
-        if line.strip() == "---":
-            content_start = i + 1
-            break
-        yaml_lines.append(line)
-    if content_start is None:
-        return {}, file_content
-    yaml_str = "\n".join(yaml_lines)
     try:
-        metadata = yaml.safe_load(yaml_str) or {}
+        metadata = yaml.safe_load(yaml_interior) or {}
         if not isinstance(metadata, dict):
             logger.error("YAML frontmatter is not a mapping")
             return None, file_content
-        remaining = "\n".join(lines[content_start:])
-        if file_content.endswith("\n") and not remaining.endswith("\n"):
-            remaining += "\n"
-        return metadata, remaining
+        return metadata, body
     except yaml.YAMLError as e:
         logger.error("Error parsing YAML: %s", e)
         return None, file_content
@@ -525,68 +563,149 @@ def merge_weekly_cycle_properties(existing: dict, managed: dict) -> dict:
     return merged
 
 
-def apply_weekly_cycle_properties(content: str, properties: dict) -> str | None:
-    """Insert or refresh YAML frontmatter; preserve extra keys and the body.
+def apply_weekly_cycle_properties(
+    content: str,
+    properties: dict,
+    *,
+    insert_only: bool = False,
+) -> str | None:
+    """Insert or refresh YAML frontmatter; the body stays byte-identical.
 
-    Legacy notes whose first lines are plain-text cycle dates (no frontmatter)
-    have those two lines stripped. Returns ``None`` if existing YAML is invalid.
+    ``insert_only`` writes just ``Newsletter`` at the approved position and
+    leaves every other YAML byte unchanged. Returns ``None`` if existing YAML
+    is invalid.
     """
-    had_frontmatter = _starts_with_frontmatter(content)
+    yaml_interior, body = split_note(content)
     metadata, remaining = extract_yaml_frontmatter(content)
     if metadata is None:
         return None
-    if not had_frontmatter:
-        remaining = strip_legacy_cycle_date_lines(remaining)
-        if remaining and not remaining.startswith("\n"):
-            remaining = "\n" + remaining
+    if insert_only:
+        if yaml_interior is None:
+            return content
+        if "Newsletter" not in properties:
+            return content
+        updated, _status, _keys = insert_missing_yaml_keys(
+            content,
+            ordered_keys=MANAGED_PROPERTY_KEYS,
+            values={"Newsletter": properties["Newsletter"]},
+        )
+        return updated
+    if yaml_interior is None:
+        remaining = content
+        merged = merge_weekly_cycle_properties(metadata, properties)
+        dumped = dump_weekly_cycle_frontmatter(merged)
+        if not dumped.endswith("\n"):
+            dumped += "\n"
+        return dumped + remaining
     merged = merge_weekly_cycle_properties(metadata, properties)
-    return dump_weekly_cycle_frontmatter(merged) + remaining
+    dumped = dump_weekly_cycle_frontmatter(merged)
+    # dump ends with ``---\n``; keep the exact original body after the fence.
+    if dumped.endswith("\n"):
+        dumped = dumped[:-1]
+    return dumped + remaining
 
 
-def _find_cycle_file_for_range(
-    dbx: dropbox.Dropbox, vault_path: str, date_range: str
+def _find_cycle_file_for_dates(
+    dbx: dropbox.Dropbox, vault_path: str, start: date, end: date
 ) -> tuple[str, str] | None:
-    """Return ``(path_display, filename)`` for the cycle note matching ``date_range``."""
+    """Return ``(path_display, filename)`` for the cycle covering ``start``–``end``."""
     weekly_folder = _resolve_weekly_cycles_folder(dbx, vault_path)
     entries = _list_folder_entries_safe(dbx, weekly_folder)
+    for entry in _iter_file_entries(entries):
+        parsed = parse_period_filename(entry.name)
+        if parsed is None or parsed.kind != KIND_CYCLE:
+            continue
+        if parsed.start == start and parsed.end == end:
+            return _file_path_display(entry), entry.name
+    date_range = format_cycle_date_range(
+        datetime.combine(start, datetime.min.time()),
+        datetime.combine(end, datetime.min.time()),
+    )
     filename = _find_existing_cycle_filename(entries, date_range)
-    if not filename:
+    if not filename or is_conflicted_copy_path(filename):
         return None
-    for entry in entries:
-        if isinstance(entry, dropbox.files.FileMetadata) and entry.name == filename:
+    for entry in _iter_file_entries(entries):
+        if entry.name == filename:
             return _file_path_display(entry), filename
     return f"{weekly_folder}/{filename}", filename
+
+
+def _find_cycle_file_by_path(
+    dbx: dropbox.Dropbox, vault_path: str, path: str
+) -> tuple[str, str] | None:
+    """Resolve ``--path`` as a Dropbox path or filename in ``_Weekly-Cycles``."""
+    if is_conflicted_copy_path(path):
+        logger.warning("Refusing conflicted copy path: %s", path)
+        return None
+    weekly_folder = _resolve_weekly_cycles_folder(dbx, vault_path)
+    entries = _list_folder_entries_safe(dbx, weekly_folder)
+    needle = path.rstrip("/").rsplit("/", 1)[-1]
+    for entry in _iter_file_entries(entries):
+        display = _file_path_display(entry)
+        if (
+            entry.name == path
+            or display == path
+            or entry.name == needle
+            or display.endswith("/" + needle)
+        ):
+            return display, entry.name
+    return None
 
 
 def update_weekly_cycle_properties(
     target_date: datetime | date | None = None,
     *,
     dry_run: bool = False,
+    insert_only: bool = False,
+    path: str | None = None,
 ) -> bool:
     """Refresh YAML frontmatter on the Weekly Cycle note containing ``target_date``.
 
     Uses ``update_with_retry`` / ``WriteMode.update(rev)`` and the downloaded
     ``path_display``. ``--dry-run`` prints the result and does not upload.
+    ``--insert-only`` writes just ``Newsletter``. ``--path`` targets a file
+    by Dropbox path or filename (including unpadded legacy names).
     """
     vault_path = os.getenv("DROPBOX_OBSIDIAN_VAULT_PATH")
     if not vault_path:
         logger.error("DROPBOX_OBSIDIAN_VAULT_PATH environment variable not set")
         return False
 
-    target = _as_datetime(target_date) if target_date is not None else _now()
-    cycle_start, cycle_end = cycle_bounds_for_date(target)
-    date_range = format_cycle_date_range(cycle_start, cycle_end)
-
     try:
         dbx = _get_dropbox_client()
-        found = _find_cycle_file_for_range(dbx, vault_path, date_range)
-        if not found:
-            logger.error("No weekly cycle file found for date range %s", date_range)
-            return False
-        upload_path, filename = found
-        cycle_number = parse_cycle_number(filename)
+        if path:
+            found = _find_cycle_file_by_path(dbx, vault_path, path)
+            if not found:
+                logger.error("No weekly cycle file found for path %s", path)
+                return False
+            upload_path, filename = found
+            parsed = parse_period_filename(filename)
+            if parsed is None:
+                logger.error("Could not parse cycle dates from '%s'", filename)
+                return False
+            cycle_start = datetime.combine(parsed.start, datetime.min.time())
+            cycle_end = datetime.combine(parsed.end, datetime.min.time())
+            cycle_number = parsed.number
+        else:
+            target = _as_datetime(target_date) if target_date is not None else _now()
+            cycle_start, cycle_end = cycle_bounds_for_date(target)
+            found = _find_cycle_file_for_dates(
+                dbx, vault_path, _as_date(cycle_start), _as_date(cycle_end)
+            )
+            if not found:
+                logger.error(
+                    "No weekly cycle file found for %s – %s",
+                    _as_date(cycle_start).isoformat(),
+                    _as_date(cycle_end).isoformat(),
+                )
+                return False
+            upload_path, filename = found
+            cycle_number = parse_cycle_number(filename)
         if cycle_number is None:
             logger.error("Could not parse cycle number from '%s'", filename)
+            return False
+        if is_conflicted_copy_path(upload_path) or is_conflicted_copy_path(filename):
+            logger.warning("Skipping conflicted copy: %s", upload_path)
             return False
 
         weekly_entries = _list_folder_entries_safe(
@@ -602,7 +721,9 @@ def update_weekly_cycle_properties(
         )
 
         def apply_properties(content: str):
-            updated = apply_weekly_cycle_properties(content, properties)
+            updated = apply_weekly_cycle_properties(
+                content, properties, insert_only=insert_only
+            )
             if updated is None:
                 return None, False
             return updated, True
@@ -611,7 +732,9 @@ def update_weekly_cycle_properties(
             from services.obsidian.utils.dropbox_rev_safe import download_text_with_rev
 
             note = download_text_with_rev(dbx, upload_path)
-            updated = apply_weekly_cycle_properties(note.content, properties)
+            updated = apply_weekly_cycle_properties(
+                note.content, properties, insert_only=insert_only
+            )
             if updated is None:
                 logger.error("No valid YAML metadata found in %s", upload_path)
                 return False
@@ -627,7 +750,10 @@ def update_weekly_cycle_properties(
                 "kind": "weekly_cycle_properties",
                 "payload_ref": filename,
                 "target": upload_path,
-                "payload": {"date": _as_date(target).isoformat()},
+                "payload": {
+                    "date": _as_date(cycle_start).isoformat(),
+                    "insert_only": insert_only,
+                },
             },
         )
         if status == "error":
@@ -639,6 +765,12 @@ def update_weekly_cycle_properties(
         if has_yaml is False:
             logger.error("No valid YAML metadata found in weekly cycle file.")
             return False
+        if status == "skipped_recent":
+            logger.warning(
+                "Skipped %s: Dropbox server_modified is under 120s old",
+                upload_path,
+            )
+            return True
         if status == "deferred":
             logger.warning(
                 "Deferred weekly cycle properties for %s (rev conflict; no overwrite)",
@@ -664,6 +796,15 @@ def main():
         help="Update the cycle containing this YYYY-MM-DD (default: today)",
     )
     parser.add_argument(
+        "--path",
+        help="Exact Dropbox path or filename of the cycle note to update",
+    )
+    parser.add_argument(
+        "--insert-only",
+        action="store_true",
+        help="Insert only the Newsletter key; leave all other YAML and the body unchanged",
+    )
+    parser.add_argument(
         "--dry-run",
         action="store_true",
         help="Print the updated note without uploading",
@@ -674,7 +815,12 @@ def main():
     target = None
     if args.date:
         target = datetime.strptime(args.date, "%Y-%m-%d")
-    success = update_weekly_cycle_properties(target_date=target, dry_run=args.dry_run)
+    success = update_weekly_cycle_properties(
+        target_date=target,
+        dry_run=args.dry_run,
+        insert_only=args.insert_only,
+        path=args.path,
+    )
     sys.exit(0 if success else 1)
 
 

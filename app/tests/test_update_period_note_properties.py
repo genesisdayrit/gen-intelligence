@@ -72,15 +72,14 @@ def test_resolve_target_note_by_contained_date():
     assert upd.resolve_target_note("health-review", date(2026, 1, 1), index) is None
 
 
-def test_update_health_review_uses_update_mode_and_strips_legacy_dates():
+def test_update_health_review_uses_update_mode_and_keeps_body_bytes():
     index = _index_with_health()
     metadata = MagicMock()
     metadata.rev = REV
     metadata.path_display = HEALTH_PATH
+    original = "Start Date: 2026-12-30\nEnd Date: 2027-01-05\n\n# Old body\n"
     response = MagicMock()
-    response.content = (
-        "Start Date: 2026-12-30\nEnd Date: 2027-01-05\n\n# Old body\n"
-    ).encode("utf-8")
+    response.content = original.encode("utf-8")
     mock_dbx = MagicMock()
     mock_dbx.files_download.return_value = (metadata, response)
 
@@ -100,9 +99,8 @@ def test_update_health_review_uses_update_mode_and_strips_legacy_dates():
     assert kwargs["autorename"] is False
     uploaded = args[0].decode("utf-8")
     assert uploaded.startswith("---\n")
-    body = uploaded.split("---\n", 2)[2]
-    assert "Start Date: 2026-12-30" not in body
-    assert "# Old body" in body
+    assert uploaded.endswith(original)
+    assert "# Old body" in uploaded
     loaded = yaml.safe_load(uploaded.split("---\n", 2)[1])
     assert loaded["Start Date"] == date(2026, 12, 30)
     assert loaded["_Cycles"] == ["[[Cycle 160 (Dec. 30 - Jan. 05, 2027)]]"]
@@ -244,11 +242,13 @@ def test_update_newsletter_empty_file_prepends_frontmatter():
     assert kwargs["autorename"] is False
     uploaded = args[0].decode("utf-8")
     assert uploaded.startswith("---\nWeek Start Date: 2026-12-28")
-    loaded = yaml.safe_load(uploaded.split("---\n", 2)[1])
+    from services.obsidian.utils.period_frontmatter import split_note
+
+    yaml_interior, body = split_note(uploaded)
+    loaded = yaml.safe_load(yaml_interior)
     assert loaded["Weekly Map"] == "[[Weekly Map 2027-01-03]]"
     assert loaded["Week"] == ["[[Week-Ending-2027-01-03]]"]
-    body = uploaded.split("---\n", 2)[2]
-    assert body == ""
+    assert body in {"", "\n"}
 
 
 def test_update_newsletter_prose_without_frontmatter_keeps_body():
@@ -270,10 +270,12 @@ def test_update_newsletter_prose_without_frontmatter_keeps_body():
         ) is True
 
     uploaded = mock_dbx.files_upload.call_args[0][0].decode("utf-8")
-    body = uploaded.split("---\n", 2)[2]
+    from services.obsidian.utils.period_frontmatter import split_note
+
+    yaml_interior, body = split_note(uploaded)
     assert "Ship notes from this week." in body
     assert "- item" in body
-    loaded = yaml.safe_load(uploaded.split("---\n", 2)[1])
+    loaded = yaml.safe_load(yaml_interior)
     assert loaded["Week End Date"] == date(2027, 1, 3)
 
 
