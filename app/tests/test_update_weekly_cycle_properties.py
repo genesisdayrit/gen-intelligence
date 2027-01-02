@@ -543,7 +543,7 @@ def test_yaml_frontmatter_does_not_break_issues_touched_or_updates_writers():
     assert uploaded["content"].startswith("---\n")
 
 
-def test_apply_strips_legacy_plain_text_dates_and_preserves_body():
+def test_apply_keeps_legacy_plain_text_dates_in_body():
     legacy = (
         "Cycle Start Date: 2026-12-30\n"
         "Cycle End Date: 2027-01-05\n"
@@ -555,13 +555,9 @@ def test_apply_strips_legacy_plain_text_dates_and_preserves_body():
     updated = mod.apply_weekly_cycle_properties(legacy, properties)
     assert updated is not None
     assert updated.startswith(APPROVED_FRONTMATTER[: len("---\nCycle Start Date")])
-    assert "Cycle Start Date: 2026-12-30" in updated.split("\n---\n", 1)[0]
-    body = updated.split("\n---\n", 1)[1]
-    assert "Cycle Start Date:" not in body
-    assert "Cycle End Date:" not in body
-    assert body.lstrip("\n") == LEGACY_BODY
-    assert "### Wednesday -" in body
-    assert "### Tuesday -" in body
+    assert updated.endswith(legacy)
+    assert "### Wednesday -" in updated
+    assert "### Tuesday -" in updated
 
 
 def test_apply_preserves_extra_yaml_keys_after_managed_order():
@@ -624,7 +620,9 @@ def test_update_weekly_cycle_properties_uses_update_mode_not_overwrite():
     uploaded = args[0].decode("utf-8")
     assert uploaded.startswith("---\n")
     assert "Cycle Start Date: 2026-12-30" in uploaded
-    assert uploaded.split("\n---\n", 1)[1].lstrip("\n").startswith("### Wednesday -")
+    from services.obsidian.utils.period_frontmatter import note_body
+
+    assert "### Wednesday -" in note_body(uploaded)
 
 
 def test_update_weekly_cycle_properties_dry_run_does_not_upload():

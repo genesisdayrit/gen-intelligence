@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import logging
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from typing import Any, Callable, Literal
 
 import dropbox
@@ -20,6 +21,7 @@ import dropbox
 logger = logging.getLogger(__name__)
 
 CONFLICTED_COPY_TOKEN = "conflicted copy"
+RECENT_WRITE_SECONDS = 120
 
 RevSafeStatus = Literal["updated", "deferred"]
 
@@ -186,6 +188,31 @@ class DownloadedNote:
     path: str
     content: str
     rev: str
+    server_modified: datetime | None = None
+
+
+def as_utc_datetime(value: object) -> datetime | None:
+    """Coerce Dropbox ``server_modified`` to an aware UTC datetime."""
+    if not isinstance(value, datetime):
+        return None
+    if value.tzinfo is None:
+        return value.replace(tzinfo=timezone.utc)
+    return value.astimezone(timezone.utc)
+
+
+def is_recently_modified(
+    server_modified: datetime | None,
+    *,
+    now: datetime | None = None,
+    window_seconds: int = RECENT_WRITE_SECONDS,
+) -> bool:
+    """True when ``server_modified`` is within the skip window (default 120s)."""
+    modified = as_utc_datetime(server_modified)
+    if modified is None:
+        return False
+    current = now if now is not None else datetime.now(timezone.utc)
+    current = as_utc_datetime(current) or current
+    return (current - modified).total_seconds() < window_seconds
 
 
 def download_text_with_rev(dbx: dropbox.Dropbox, file_path: str) -> DownloadedNote:
@@ -203,7 +230,15 @@ def download_text_with_rev(dbx: dropbox.Dropbox, file_path: str) -> DownloadedNo
     path_display = (
         getattr(metadata, "path_display", None) if metadata is not None else None
     )
-    return DownloadedNote(path=path_display or file_path, content=content, rev=rev)
+    server_modified = as_utc_datetime(
+        getattr(metadata, "server_modified", None) if metadata is not None else None
+    )
+    return DownloadedNote(
+        path=path_display or file_path,
+        content=content,
+        rev=rev,
+        server_modified=server_modified,
+    )
 
 
 def as_defer_specs(file_path: str, defer: object | None, *, kind: str) -> list[dict[str, Any]]:
@@ -270,6 +305,15 @@ def update_with_retry(
                 file_path,
             )
             return "error", last_meta, None
+
+        if is_recently_modified(note.server_modified):
+            logger.warning(
+                "Skipping %s: server_modified %s is under %ss old",
+                file_path,
+                note.server_modified,
+                RECENT_WRITE_SECONDS,
+            )
+            return "skipped_recent", last_meta, note.content
 
         updated, last_meta = apply_fn(note.content)
         if updated is None or updated == note.content:

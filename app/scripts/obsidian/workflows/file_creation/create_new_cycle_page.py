@@ -160,11 +160,15 @@ def cycle_filename(cycle_number: int, date_range: str) -> str:
 
 def _fetch_last_cycle_number(entries: list) -> int:
     """Get the highest cycle number from existing files."""
+    from services.obsidian.utils.dropbox_rev_safe import is_conflicted_copy_path
+
     cycle_numbers = []
     for entry in entries:
         if not isinstance(entry, dropbox.files.FileMetadata):
             continue
         if not entry.name.startswith("Cycle "):
+            continue
+        if is_conflicted_copy_path(entry.name):
             continue
         try:
             cycle_numbers.append(int(entry.name.split(" ")[1]))
@@ -175,9 +179,15 @@ def _fetch_last_cycle_number(entries: list) -> int:
 
 def _find_existing_cycle_filename(entries: list, date_range: str) -> str | None:
     """Return the on-disk filename if a cycle note for ``date_range`` exists."""
+    from services.obsidian.utils.dropbox_rev_safe import is_conflicted_copy_path
+
     needle = date_range.lower()
     for entry in entries:
-        if isinstance(entry, dropbox.files.FileMetadata) and needle in entry.name.lower():
+        if not isinstance(entry, dropbox.files.FileMetadata):
+            continue
+        if is_conflicted_copy_path(entry.name):
+            continue
+        if needle in entry.name.lower():
             return entry.name
     return None
 

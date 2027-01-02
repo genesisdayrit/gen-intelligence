@@ -21,6 +21,8 @@ from typing import Iterable
 import dropbox
 import yaml
 
+from services.obsidian.utils.dropbox_rev_safe import is_conflicted_copy_path
+
 logger = logging.getLogger(__name__)
 
 KIND_CYCLE = "Cycle"
@@ -82,8 +84,9 @@ NEWSLETTER_KEYS = (
 )
 
 _WEEKLY_RANGE_RE = re.compile(
-    r"^(Cycle|Weekly Health Review) (\d+) \("
-    r"([A-Za-z]{3})\. (\d{1,2}) - ([A-Za-z]{3})\. (\d{1,2}), (\d{4})\)"
+    r"^(Cycle|Weekly Health Review)\s+(\d+)\s+\("
+    r"([A-Za-z]{3,9})\.?\s+(\d{1,2})\s*-\s*"
+    r"([A-Za-z]{3,9})\.?\s+(\d{1,2}),?\s+(\d{4})\)"
     r"(?:\.md)?$",
     re.IGNORECASE,
 )
@@ -112,7 +115,8 @@ _NEWSLETTER_IGNORE_RE = re.compile(
 _LEGACY_DATE_LINE_RE = re.compile(
     r"^(Start Date|End Date):\s*\d{4}-\d{2}-\d{2}\s*$"
 )
-_FRONTMATTER_RE = re.compile(r"\A---\r?\n(.*?)\r?\n---\r?\n?", re.DOTALL)
+_FRONTMATTER_OPEN_RE = re.compile(r"\A---\r?\n")
+_TOP_LEVEL_YAML_KEY_RE = re.compile(r"^([^ \t\r\n#-][^:\r\n]*?)\s*:")
 
 
 class PeriodFrontmatterDumper(yaml.SafeDumper):
@@ -321,9 +325,11 @@ def parse_newsletter_filename(name: str) -> PeriodNote | None:
 
     Accepts legacy punctuation (missing period after the month, hyphen after
     Newsletter, missing comma, period after the day, no space after Newsletter).
-    Skips Interchapter / Weekly Business files and names whose date cannot be
-    parsed as a real Sunday — never guesses the week.
+    Skips Interchapter / Weekly Business files, conflicted copies, and names
+    whose date cannot be parsed as a real Sunday — never guesses the week.
     """
+    if is_conflicted_copy_path(name):
+        return None
     stem = filename_stem(name).strip()
     if _NEWSLETTER_IGNORE_RE.search(stem):
         return None
@@ -356,6 +362,8 @@ def parse_newsletter_filename(name: str) -> PeriodNote | None:
 
 def parse_period_filename(name: str) -> PeriodNote | None:
     """Parse a Cycle / Health Review / Weekly Map / Newsletter / Long-Cycle filename."""
+    if is_conflicted_copy_path(name):
+        return None
     stem = filename_stem(name)
     weekly = _WEEKLY_RANGE_RE.match(stem)
     if weekly:
@@ -436,10 +444,15 @@ def latest_numbered(notes: Iterable[PeriodNote]) -> PeriodNote | None:
 
 
 def note_containing(notes: Iterable[PeriodNote], target: date) -> PeriodNote | None:
+    """Period covering ``target``. If two share a boundary day, prefer the one that starts on ``target``."""
     matches = [note for note in notes if note.start <= target <= note.end]
     if not matches:
         return None
-    matches.sort(key=lambda note: (note.start, note.end))
+    on_start = [note for note in matches if note.start == target]
+    if on_start:
+        on_start.sort(key=lambda note: (note.end, note.stem))
+        return on_start[0]
+    matches.sort(key=lambda note: (note.start, note.end, note.stem))
     return matches[0]
 
 
@@ -606,6 +619,33 @@ def default_adjacent_long_cycle(
     return adj_kind, adj_number, adj_start, adj_end
 
 
+def _date_adjacent_long_cycle(
+    notes: Iterable[PeriodNote],
+    start: date,
+    end: date,
+    direction: str,
+) -> PeriodNote | None:
+    """Neighbor that ends the day before ``start``, or shares the boundary day."""
+    candidates: list[PeriodNote] = []
+    for note in notes:
+        if direction == "prev":
+            if note.end == start - timedelta(days=1) or (
+                note.end == start and note.start < start
+            ):
+                candidates.append(note)
+        elif note.start == end + timedelta(days=1) or (
+            note.start == end and note.end > end
+        ):
+            candidates.append(note)
+    if not candidates:
+        return None
+    if direction == "prev":
+        candidates.sort(key=lambda note: (note.end != start - timedelta(days=1), -note.start.toordinal(), note.stem))
+    else:
+        candidates.sort(key=lambda note: (note.start != end + timedelta(days=1), note.start, note.stem))
+    return candidates[0]
+
+
 def _infer_adjacent_number(
     kind: str,
     number: int,
@@ -657,16 +697,7 @@ def adjacent_long_cycle_stem(
     index: VaultPeriodIndex,
 ) -> str | None:
     """On-disk date-adjacent file, else predicted 6-week / 2-week neighbor."""
-    if direction == "prev":
-        match = next(
-            (note for note in index.long_cycles if note.end == start - timedelta(days=1)),
-            None,
-        )
-    else:
-        match = next(
-            (note for note in index.long_cycles if note.start == end + timedelta(days=1)),
-            None,
-        )
+    match = _date_adjacent_long_cycle(index.long_cycles, start, end, direction)
     if match is not None:
         return match.stem
     if number is None:
@@ -746,42 +777,97 @@ def dump_frontmatter(metadata: dict) -> str:
     )
 
 
+def dump_yaml_key(key: str, value: object) -> str:
+    """Dump a single top-level YAML field, including its trailing newline."""
+    return dump_frontmatter({key: value})
+
+
+def detect_newline(text: str) -> str:
+    return "\r\n" if "\r\n" in text else "\n"
+
+
+def split_note(content: str) -> tuple[str | None, str]:
+    """Split a note into ``(yaml_interior_or_None, exact_rest)``.
+
+    ``exact_rest`` is everything after the closing ``---`` fence, including
+    any following newlines. The close is the first *line* that is exactly
+    ``---`` after the opener, so later ``---`` rules in the body stay in the
+    body. No-frontmatter notes return ``(None, content)``.
+    """
+    if content.startswith("\ufeff"):
+        content = content[1:]
+    open_match = _FRONTMATTER_OPEN_RE.match(content)
+    if not open_match:
+        return None, content
+    pos = open_match.end()
+    while pos <= len(content):
+        nl = content.find("\n", pos)
+        raw_line = content[pos:] if nl == -1 else content[pos:nl]
+        line = raw_line[:-1] if raw_line.endswith("\r") else raw_line
+        if line == "---":
+            yaml_interior = content[open_match.end() : pos]
+            body = content[pos + 3 :]
+            return yaml_interior, body
+        if nl == -1:
+            break
+        pos = nl + 1
+    return None, content
+
+
+def reconstruct_note(yaml_interior: str, body: str, *, newline: str = "\n") -> str:
+    """Join YAML interior and the exact body bytes after the closing fence."""
+    interior = yaml_interior
+    if interior and not interior.endswith(("\n", "\r")):
+        interior = interior + newline
+    return f"---{newline}{interior}---{body}"
+
+
 def extract_frontmatter(content: str) -> tuple[dict | None, str]:
     """Split YAML frontmatter from body.
 
     Returns ``({}, original)`` when there is no frontmatter. Returns
     ``(None, original)`` when a ``---`` block exists but YAML is invalid.
+    The body is the exact bytes after the closing fence.
     """
-    if not content.startswith("---"):
-        return {}, content
-    match = _FRONTMATTER_RE.match(content)
-    if not match:
+    yaml_interior, body = split_note(content)
+    if yaml_interior is None:
         return {}, content
     try:
-        metadata = yaml.safe_load(match.group(1)) or {}
+        metadata = yaml.safe_load(yaml_interior) or {}
     except yaml.YAMLError as exc:
         logger.error("Error parsing YAML frontmatter: %s", exc)
         return None, content
     if not isinstance(metadata, dict):
         return None, content
-    return metadata, content[match.end() :]
+    return metadata, body
+
+
+def note_body(content: str) -> str:
+    """Exact body bytes: after the closing fence, or the whole note if none."""
+    yaml_interior, body = split_note(content)
+    if yaml_interior is None:
+        return content
+    return body
 
 
 def strip_frontmatter_body(content: str) -> str:
     """Body only, stripping a leading YAML block if present (templates)."""
-    if not content.startswith("---"):
+    yaml_interior, body = split_note(content)
+    if yaml_interior is None:
         return content
-    metadata, body = extract_frontmatter(content)
+    metadata, _parsed_body = extract_frontmatter(content)
     if metadata is None:
-        return content
-    if metadata == {} and body == content:
         return content
     logger.info("Stripped YAML frontmatter from template/body before prepending generated keys.")
     return body.lstrip("\n")
 
 
 def strip_legacy_health_review_dates(body: str) -> str:
-    """Drop leading plain-text ``Start Date:`` / ``End Date:`` lines."""
+    """Drop leading plain-text ``Start Date:`` / ``End Date:`` lines.
+
+    Kept for callers that still want it. Updaters do not use this — bodies
+    stay byte-identical.
+    """
     lines = body.splitlines()
     index = 0
     while index < len(lines) and not lines[index].strip():
@@ -811,11 +897,15 @@ def merge_frontmatter(existing: dict | None, canonical: dict) -> dict:
 
 
 def render_note(metadata: dict, body: str = "") -> str:
+    """Render a new note. Updaters should use ``render_updated_note`` instead."""
     dumped = dump_frontmatter(metadata)
-    cleaned = body.lstrip("\n")
-    if cleaned and not cleaned.endswith("\n"):
-        cleaned += "\n"
-    return f"---\n{dumped}---\n{cleaned}"
+    return f"---\n{dumped}---\n{body}"
+
+
+def render_updated_note(metadata: dict, body: str) -> str:
+    """Re-dump managed YAML and append the exact original body bytes."""
+    dumped = dump_frontmatter(metadata)
+    return f"---\n{dumped}---{body}"
 
 
 def yaml_key_order(frontmatter_text: str) -> list[str]:
@@ -829,6 +919,89 @@ def yaml_key_order(frontmatter_text: str) -> list[str]:
         if ":" in line:
             keys.append(line.split(":", 1)[0])
     return keys
+
+
+def top_level_key_spans(yaml_text: str) -> list[tuple[str, int, int]]:
+    """``(key, start, end)`` offsets of top-level keys in ``yaml_text``."""
+    spans: list[tuple[str, int, int]] = []
+    offset = 0
+    for line in yaml_text.splitlines(keepends=True):
+        match = _TOP_LEVEL_YAML_KEY_RE.match(line)
+        if match:
+            spans.append((match.group(1), offset, offset + len(line)))
+        elif spans:
+            key, start, _end = spans[-1]
+            spans[-1] = (key, start, offset + len(line))
+        offset += len(line)
+    return spans
+
+
+def insert_missing_yaml_keys(
+    content: str,
+    *,
+    ordered_keys: tuple[str, ...],
+    values: dict,
+) -> tuple[str, str, list[str]]:
+    """Insert missing keys into existing YAML without rewriting other bytes.
+
+    Returns ``(updated_content, status, inserted_keys)`` where status is
+    ``noop``, ``insert``, or ``prepend``. ``prepend`` is for notes with no
+    frontmatter: the dumped ``values`` block is prefixed to the original
+    bytes. Existing keys are never rewritten.
+    """
+    yaml_interior, body = split_note(content)
+    if yaml_interior is None:
+        dumped = dump_frontmatter(values)
+        prefix = f"---\n{dumped}---"
+        if content and not content.startswith(("\n", "\r")):
+            prefix += "\n"
+        return prefix + content, "prepend", list(values.keys())
+
+    newline = detect_newline(content)
+    spans = top_level_key_spans(yaml_interior)
+    present = {key for key, _start, _end in spans}
+    inserted: list[str] = []
+    updated_yaml = yaml_interior
+    for key in ordered_keys:
+        if key not in values or key in present:
+            continue
+        fragment = dump_yaml_key(key, values[key])
+        if newline != "\n":
+            fragment = fragment.replace("\n", newline)
+        insert_at = _insertion_offset(spans, ordered_keys, key, len(updated_yaml))
+        if insert_at > 0 and updated_yaml[insert_at - 1] not in "\n\r":
+            fragment = newline + fragment
+        updated_yaml = updated_yaml[:insert_at] + fragment + updated_yaml[insert_at:]
+        inserted.append(key)
+        present.add(key)
+        spans = top_level_key_spans(updated_yaml)
+
+    if not inserted:
+        return content, "noop", []
+    return reconstruct_note(updated_yaml, body, newline=newline), "insert", inserted
+
+
+def _insertion_offset(
+    spans: list[tuple[str, int, int]],
+    ordered_keys: tuple[str, ...],
+    new_key: str,
+    fallback: int,
+) -> int:
+    """Byte offset in YAML interior where ``new_key`` should be inserted."""
+    positions = {key: end for key, _start, end in spans}
+    starts = {key: start for key, start, _end in spans}
+    if new_key not in ordered_keys:
+        return fallback
+    index = ordered_keys.index(new_key)
+    for pred in reversed(ordered_keys[:index]):
+        if pred in positions:
+            return positions[pred]
+    for succ in ordered_keys[index + 1 :]:
+        if succ in starts:
+            return starts[succ]
+    if spans:
+        return spans[-1][2]
+    return fallback
 
 
 # ===== Property builders =====
@@ -988,60 +1161,147 @@ def build_newsletter_note(
     return render_note(merge_frontmatter(existing, canonical), body)
 
 
-def apply_health_review_update(content: str, index: VaultPeriodIndex, note: PeriodNote) -> str:
-    metadata, body = extract_frontmatter(content)
-    if metadata is None:
-        metadata, body = {}, content
-    body = strip_legacy_health_review_dates(body)
-    return build_health_review_note(
-        note.start,
-        note.end,
-        index,
-        number=note.number,
-        body=body,
-        existing=metadata,
+def _canonical_for_note(note: PeriodNote, index: VaultPeriodIndex) -> dict:
+    if note.kind == KIND_HEALTH_REVIEW:
+        return build_health_review_properties(
+            note.start, note.end, index, number=note.number
+        )
+    if note.kind == KIND_WEEKLY_MAP:
+        return build_weekly_map_properties(note.start, note.end, index)
+    if note.kind == KIND_NEWSLETTER:
+        return build_newsletter_properties(note.start, note.end, index)
+    return build_long_cycle_properties(
+        note.start, note.end, index, kind=note.kind, number=note.number
     )
 
 
-def apply_weekly_map_update(content: str, index: VaultPeriodIndex, note: PeriodNote) -> str:
-    metadata, body = extract_frontmatter(content)
+def _ordered_keys_for_kind(kind: str) -> tuple[str, ...]:
+    if kind == KIND_HEALTH_REVIEW:
+        return HEALTH_REVIEW_KEYS
+    if kind == KIND_WEEKLY_MAP:
+        return WEEKLY_MAP_KEYS
+    if kind == KIND_NEWSLETTER:
+        return NEWSLETTER_KEYS
+    return LONG_CYCLE_KEYS
+
+
+def _insert_only_keys_for_kind(kind: str) -> tuple[str, ...]:
+    if kind in {KIND_SIX_WEEK, KIND_COOLING}:
+        return ("_Newsletters",)
+    if kind == KIND_NEWSLETTER:
+        return NEWSLETTER_KEYS
+    return ("Newsletter",)
+
+
+def apply_period_update(
+    content: str,
+    index: VaultPeriodIndex,
+    note: PeriodNote,
+    *,
+    insert_only: bool = False,
+) -> str:
+    """Refresh or insert-only-update YAML; body bytes are never rewritten."""
+    canonical = _canonical_for_note(note, index)
+    ordered = _ordered_keys_for_kind(note.kind)
+    if insert_only:
+        if note.kind == KIND_NEWSLETTER:
+            yaml_interior, _body = split_note(content)
+            if yaml_interior is None:
+                return insert_missing_yaml_keys(
+                    content, ordered_keys=NEWSLETTER_KEYS, values=canonical
+                )[0]
+            missing = {
+                key: canonical[key]
+                for key in NEWSLETTER_KEYS
+                if key in canonical
+            }
+            return insert_missing_yaml_keys(
+                content, ordered_keys=NEWSLETTER_KEYS, values=missing
+            )[0]
+        insert_keys = _insert_only_keys_for_kind(note.kind)
+        yaml_interior, _body = split_note(content)
+        if yaml_interior is None:
+            return content
+        values = {key: canonical[key] for key in insert_keys if key in canonical}
+        return insert_missing_yaml_keys(
+            content, ordered_keys=ordered, values=values
+        )[0]
+
+    yaml_interior, exact_body = split_note(content)
+    metadata, _parsed_body = extract_frontmatter(content)
     if metadata is None:
-        metadata, body = {}, content
-    return build_weekly_map_note(
-        note.start,
-        note.end,
-        index,
-        body=body,
-        existing=metadata,
-    )
+        return content
+    if yaml_interior is None:
+        dumped = dump_frontmatter(merge_frontmatter({}, canonical))
+        prefix = f"---\n{dumped}---"
+        if content and not content.startswith(("\n", "\r")):
+            prefix += "\n"
+        return prefix + content
+    return render_updated_note(merge_frontmatter(metadata, canonical), exact_body)
 
 
-def apply_long_cycle_update(content: str, index: VaultPeriodIndex, note: PeriodNote) -> str:
-    metadata, body = extract_frontmatter(content)
-    if metadata is None:
-        metadata, body = {}, content
-    return build_long_cycle_note(
-        note.start,
-        note.end,
-        index,
-        kind=note.kind,
-        number=note.number,
-        body=body,
-        existing=metadata,
-    )
+def apply_health_review_update(
+    content: str,
+    index: VaultPeriodIndex,
+    note: PeriodNote,
+    *,
+    insert_only: bool = False,
+) -> str:
+    return apply_period_update(content, index, note, insert_only=insert_only)
 
 
-def apply_newsletter_update(content: str, index: VaultPeriodIndex, note: PeriodNote) -> str:
-    metadata, body = extract_frontmatter(content)
-    if metadata is None:
-        metadata, body = {}, content
-    return build_newsletter_note(
-        note.start,
-        note.end,
-        index,
-        body=body,
-        existing=metadata,
-    )
+def apply_weekly_map_update(
+    content: str,
+    index: VaultPeriodIndex,
+    note: PeriodNote,
+    *,
+    insert_only: bool = False,
+) -> str:
+    return apply_period_update(content, index, note, insert_only=insert_only)
+
+
+def apply_long_cycle_update(
+    content: str,
+    index: VaultPeriodIndex,
+    note: PeriodNote,
+    *,
+    insert_only: bool = False,
+) -> str:
+    return apply_period_update(content, index, note, insert_only=insert_only)
+
+
+def apply_newsletter_update(
+    content: str,
+    index: VaultPeriodIndex,
+    note: PeriodNote,
+    *,
+    insert_only: bool = False,
+) -> str:
+    return apply_period_update(content, index, note, insert_only=insert_only)
+
+
+def plan_insert_only(
+    content: str,
+    index: VaultPeriodIndex,
+    note: PeriodNote,
+) -> tuple[str, str, list[str]]:
+    """Return ``(updated, status, inserted_keys)`` for the insert-only backfill."""
+    canonical = _canonical_for_note(note, index)
+    ordered = _ordered_keys_for_kind(note.kind)
+    yaml_interior, _body = split_note(content)
+    if note.kind == KIND_NEWSLETTER:
+        if yaml_interior is None:
+            return insert_missing_yaml_keys(
+                content, ordered_keys=NEWSLETTER_KEYS, values=canonical
+            )
+        return insert_missing_yaml_keys(
+            content, ordered_keys=NEWSLETTER_KEYS, values=canonical
+        )
+    if yaml_interior is None:
+        return content, "noop", []
+    insert_keys = _insert_only_keys_for_kind(note.kind)
+    values = {key: canonical[key] for key in insert_keys if key in canonical}
+    return insert_missing_yaml_keys(content, ordered_keys=ordered, values=values)
 
 
 # ===== Dropbox vault index =====
@@ -1082,6 +1342,10 @@ def _notes_from_folder(dbx: dropbox.Dropbox, folder_path: str | None) -> list[Pe
     for entry in list_folder_entries(dbx, folder_path):
         if not isinstance(entry, dropbox.files.FileMetadata):
             continue
+        if is_conflicted_copy_path(entry.name) or is_conflicted_copy_path(
+            getattr(entry, "path_display", None)
+        ):
+            continue
         parsed = parse_period_filename(entry.name)
         if parsed is None:
             continue
@@ -1107,6 +1371,10 @@ def _newsletters_from_folder(dbx: dropbox.Dropbox, folder_path: str | None) -> l
     notes: list[PeriodNote] = []
     for entry in list_folder_entries(dbx, folder_path):
         if not isinstance(entry, dropbox.files.FileMetadata):
+            continue
+        if is_conflicted_copy_path(entry.name) or is_conflicted_copy_path(
+            getattr(entry, "path_display", None)
+        ):
             continue
         parsed = parse_newsletter_filename(entry.name)
         if parsed is None:
