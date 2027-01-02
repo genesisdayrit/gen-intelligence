@@ -151,6 +151,132 @@ def test_update_missing_note_returns_false():
     mock_dbx.files_upload.assert_not_called()
 
 
+NEWSLETTER_PATH = (
+    "/obsidian/personal/02_Weekly/_Newsletters/"
+    "Weekly Newsletter Jan. 03, 2027.md"
+)
+
+
+def _newsletter_note():
+    parsed = notes_from_filenames(["Weekly Newsletter Jan. 03, 2027.md"])[0]
+    return parsed.__class__(
+        **{
+            **parsed.__dict__,
+            "path_display": NEWSLETTER_PATH,
+            "filename": "Weekly Newsletter Jan. 03, 2027.md",
+        }
+    )
+
+
+def _index_with_newsletter():
+    from services.obsidian.utils.period_frontmatter import VaultPeriodIndex
+
+    note = _newsletter_note()
+    return VaultPeriodIndex(
+        newsletters=[note],
+        weekly_cycles=notes_from_filenames(
+            [
+                "Cycle 159 (Dec. 23 - Dec. 29, 2026).md",
+                "Cycle 160 (Dec. 30 - Jan. 05, 2027).md",
+            ]
+        ),
+        health_reviews=notes_from_filenames(
+            [
+                "Weekly Health Review 159 (Dec. 23 - Dec. 29, 2026).md",
+                "Weekly Health Review 160 (Dec. 30 - Jan. 05, 2027).md",
+            ]
+        ),
+        weekly_maps=notes_from_filenames(["Weekly Map 2027-01-03.md"]),
+        long_cycles=notes_from_filenames(
+            ["6-Week Cycle 18 (2026.12.26 - 2027.02.05).md"]
+        ),
+    )
+
+
+def test_resolve_newsletter_by_contained_date_and_legacy_name():
+    from services.obsidian.utils.period_frontmatter import VaultPeriodIndex
+
+    parsed = notes_from_filenames(["Weekly Newsletter Feb 11, 2024.md"])[0]
+    index = VaultPeriodIndex(
+        newsletters=[
+            parsed.__class__(
+                **{
+                    **parsed.__dict__,
+                    "path_display": (
+                        "/obsidian/personal/02_Weekly/_Newsletters/"
+                        "Weekly Newsletter Feb 11, 2024.md"
+                    ),
+                    "filename": "Weekly Newsletter Feb 11, 2024.md",
+                }
+            )
+        ]
+    )
+    found = upd.resolve_target_note("newsletter", date(2024, 2, 7), index)
+    assert found is not None
+    assert found.end == date(2024, 2, 11)
+    assert found.stem == "Weekly Newsletter Feb 11, 2024"
+    assert upd.resolve_target_note("newsletter", date(2027, 1, 3), index) is None
+
+
+def test_update_newsletter_empty_file_prepends_frontmatter():
+    index = _index_with_newsletter()
+    metadata = MagicMock()
+    metadata.rev = REV
+    metadata.path_display = NEWSLETTER_PATH
+    response = MagicMock()
+    response.content = b""
+    mock_dbx = MagicMock()
+    mock_dbx.files_download.return_value = (metadata, response)
+
+    with (
+        patch(f"{MODULE}._get_dropbox_client", return_value=mock_dbx),
+        patch(f"{MODULE}.load_vault_period_index", return_value=index),
+    ):
+        assert upd.update_period_note_properties(
+            "newsletter", date(2027, 1, 3)
+        ) is True
+
+    mock_dbx.files_upload.assert_called_once()
+    args, kwargs = mock_dbx.files_upload.call_args
+    assert kwargs["mode"].is_update()
+    assert kwargs["mode"].get_update() == REV
+    assert not kwargs["mode"].is_overwrite()
+    assert kwargs["autorename"] is False
+    uploaded = args[0].decode("utf-8")
+    assert uploaded.startswith("---\nWeek Start Date: 2026-12-28")
+    loaded = yaml.safe_load(uploaded.split("---\n", 2)[1])
+    assert loaded["Weekly Map"] == "[[Weekly Map 2027-01-03]]"
+    assert loaded["Week"] == ["[[Week-Ending-2027-01-03]]"]
+    body = uploaded.split("---\n", 2)[2]
+    assert body == ""
+
+
+def test_update_newsletter_prose_without_frontmatter_keeps_body():
+    index = _index_with_newsletter()
+    metadata = MagicMock()
+    metadata.rev = REV
+    metadata.path_display = NEWSLETTER_PATH
+    response = MagicMock()
+    response.content = b"Ship notes from this week.\n\n- item\n"
+    mock_dbx = MagicMock()
+    mock_dbx.files_download.return_value = (metadata, response)
+
+    with (
+        patch(f"{MODULE}._get_dropbox_client", return_value=mock_dbx),
+        patch(f"{MODULE}.load_vault_period_index", return_value=index),
+    ):
+        assert upd.update_period_note_properties(
+            "newsletter", date(2026, 12, 28)
+        ) is True
+
+    uploaded = mock_dbx.files_upload.call_args[0][0].decode("utf-8")
+    body = uploaded.split("---\n", 2)[2]
+    assert "Ship notes from this week." in body
+    assert "- item" in body
+    loaded = yaml.safe_load(uploaded.split("---\n", 2)[1])
+    assert loaded["Week End Date"] == date(2027, 1, 3)
+
+
 def test_dry_run_prints_without_upload(capsys):
     index = _index_with_health()
     metadata = MagicMock()

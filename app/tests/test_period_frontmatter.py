@@ -2,7 +2,7 @@
 
 import os
 import sys
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from unittest.mock import MagicMock, patch
 
 import dropbox
@@ -87,6 +87,36 @@ Next Long Cycle:
   - "[[2-Week Cooling Period 18 (2027.02.06 - 2027.02.19)]]"
 """
 
+APPROVED_NEWSLETTER = """\
+---
+Week Start Date: 2026-12-28
+Week End Date: 2027-01-03
+Previous Newsletter:
+  - "[[Weekly Newsletter Dec. 27, 2026]]"
+Next Newsletter:
+  - "[[Weekly Newsletter Jan. 10, 2027]]"
+Week:
+  - "[[Week-Ending-2027-01-03]]"
+Weekly Map: "[[Weekly Map 2027-01-03]]"
+_Cycles:
+  - "[[Cycle 159 (Dec. 23 - Dec. 29, 2026)]]"
+  - "[[Cycle 160 (Dec. 30 - Jan. 05, 2027)]]"
+_Long-Cycle:
+  - "[[6-Week Cycle 18 (2026.12.26 - 2027.02.05)]]"
+_Weekly Health Reviews:
+  - "[[Weekly Health Review 159 (Dec. 23 - Dec. 29, 2026)]]"
+  - "[[Weekly Health Review 160 (Dec. 30 - Jan. 05, 2027)]]"
+Journals:
+  - "[[Dec 28, 2026]]"
+  - "[[Dec 29, 2026]]"
+  - "[[Dec 30, 2026]]"
+  - "[[Dec 31, 2026]]"
+  - "[[Jan 1, 2027]]"
+  - "[[Jan 2, 2027]]"
+  - "[[Jan 3, 2027]]"
+---
+"""
+
 
 def _index(**overrides) -> mod.VaultPeriodIndex:
     base = dict(
@@ -124,6 +154,17 @@ def test_weekly_map_yaml_matches_approved_example_and_key_order():
     note = mod.build_weekly_map_note(MAP_START, MAP_END, _index())
     assert note == APPROVED_WEEKLY_MAP
     assert mod.yaml_key_order(note) == list(mod.WEEKLY_MAP_KEYS)
+
+
+def test_newsletter_yaml_matches_approved_example_and_key_order():
+    note = mod.build_newsletter_note(MAP_START, MAP_END, _index())
+    assert note == APPROVED_NEWSLETTER
+    assert mod.yaml_key_order(note) == list(mod.NEWSLETTER_KEYS)
+    loaded = yaml.safe_load(note.split("---\n", 2)[1])
+    assert loaded["Weekly Map"] == "[[Weekly Map 2027-01-03]]"
+    assert loaded["Week"] == ["[[Week-Ending-2027-01-03]]"]
+    assert loaded["Previous Newsletter"] == ["[[Weekly Newsletter Dec. 27, 2026]]"]
+    assert loaded["Next Newsletter"] == ["[[Weekly Newsletter Jan. 10, 2027]]"]
 
 
 def test_long_cycle_yaml_key_order_and_adjacent_prediction():
@@ -208,6 +249,164 @@ def test_prefers_existing_weekly_map_filename_when_present():
     assert props["Previous Weekly Map"] == ["[[Weekly Map 2026-12-27]]"]
 
 
+def test_newsletter_uses_on_disk_health_review_numbers_not_cycle_numbers():
+    """Vault health reviews run ~6 below cycle numbers because of historical gaps.
+
+    Cycle 160 (Dec. 30 - Jan. 05, 2027) pairs with Weekly Health Review 154
+    for the same Wed–Tue range. Newsletter links must use the on-disk
+    filename matched by date range, not the cycle number.
+    """
+    index = _index(
+        weekly_cycles=mod.notes_from_filenames(
+            [
+                "Cycle 159 (Dec. 23 - Dec. 29, 2026).md",
+                "Cycle 160 (Dec. 30 - Jan. 05, 2027).md",
+            ]
+        ),
+        health_reviews=mod.notes_from_filenames(
+            [
+                "Weekly Health Review 153 (Dec. 23 - Dec. 29, 2026).md",
+                "Weekly Health Review 154 (Dec. 30 - Jan. 05, 2027).md",
+            ]
+        ),
+        long_cycles=mod.notes_from_filenames(
+            ["6-Week Cycle 18 (2026.12.26 - 2027.02.05).md"]
+        ),
+    )
+    props = mod.build_newsletter_properties(MAP_START, MAP_END, index)
+    assert props["_Cycles"] == [
+        "[[Cycle 159 (Dec. 23 - Dec. 29, 2026)]]",
+        "[[Cycle 160 (Dec. 30 - Jan. 05, 2027)]]",
+    ]
+    assert props["_Weekly Health Reviews"] == [
+        "[[Weekly Health Review 153 (Dec. 23 - Dec. 29, 2026)]]",
+        "[[Weekly Health Review 154 (Dec. 30 - Jan. 05, 2027)]]",
+    ]
+    assert props["_Long-Cycle"] == [
+        "[[6-Week Cycle 18 (2026.12.26 - 2027.02.05)]]"
+    ]
+    reviews = " ".join(props["_Weekly Health Reviews"])
+    assert "Health Review 159" not in reviews
+    assert "Health Review 160" not in reviews
+
+
+def test_newsletter_health_review_fallback_from_latest_file_not_cycle_number():
+    """Missing health-review weeks predict from the latest HR file, not Cycle N."""
+    index = _index(
+        weekly_cycles=mod.notes_from_filenames(
+            [
+                "Cycle 159 (Dec. 23 - Dec. 29, 2026).md",
+                "Cycle 160 (Dec. 30 - Jan. 05, 2027).md",
+            ]
+        ),
+        health_reviews=mod.notes_from_filenames(
+            ["Weekly Health Review 153 (Dec. 23 - Dec. 29, 2026).md"]
+        ),
+    )
+    props = mod.build_newsletter_properties(MAP_START, MAP_END, index)
+    assert props["_Weekly Health Reviews"] == [
+        "[[Weekly Health Review 153 (Dec. 23 - Dec. 29, 2026)]]",
+        "[[Weekly Health Review 154 (Dec. 30 - Jan. 05, 2027)]]",
+    ]
+    assert "Health Review 160" not in " ".join(props["_Weekly Health Reviews"])
+
+
+def test_newsletter_prefers_on_disk_legacy_adjacent_filenames():
+    index = _index(
+        newsletters=mod.notes_from_filenames(
+            [
+                "Weekly Newsletter- Nov. 5, 2023.md",
+                "Weekly Newsletter Dec 27, 2026.md",
+            ]
+        )
+    )
+    props = mod.build_newsletter_properties(MAP_START, MAP_END, index)
+    assert props["Previous Newsletter"] == ["[[Weekly Newsletter Dec 27, 2026]]"]
+    assert props["Next Newsletter"] == ["[[Weekly Newsletter Jan. 10, 2027]]"]
+
+
+def test_parse_legacy_newsletter_filenames():
+    cases = {
+        "Weekly Newsletter Feb 11, 2024.md": date(2024, 2, 11),
+        "Weekly Newsletter- Nov. 5, 2023.md": date(2023, 11, 5),
+        "Weekly NewsletterJul. 07, 2024.md": date(2024, 7, 7),
+        "Weekly Newsletter May 11 2025.md": date(2025, 5, 11),
+        "Weekly Newsletter Oct 22. 2023.md": date(2023, 10, 22),
+        "Weekly Newsletter Jan. 03, 2027.md": date(2027, 1, 3),
+    }
+    for name, sunday in cases.items():
+        parsed = mod.parse_newsletter_filename(name)
+        assert parsed is not None, name
+        assert parsed.end == sunday
+        assert parsed.start == sunday - timedelta(days=6)
+        assert parsed.kind == mod.KIND_NEWSLETTER
+        assert parsed.stem == name[:-3]
+
+
+def test_parse_newsletter_skips_non_newsletters_and_unparseable():
+    skipped = [
+        "Interchapter 12.md",
+        "Interchapter-Notes.md",
+        "Weekly Business Review.md",
+        "Weekly Business Newsletter Jan. 03, 2027.md",
+        "Weekly Newsletter Jan. 01, 2027.md",  # Friday, not Sunday
+        "Weekly Newsletter Recap 01, 2027.md",
+        "Weekly Newsletter Feb 30, 2024.md",
+        "random note.md",
+    ]
+    for name in skipped:
+        assert mod.parse_newsletter_filename(name) is None, name
+        assert mod.parse_period_filename(name) is None, name
+
+
+def test_newsletter_updater_handles_empty_file_and_prose_without_frontmatter():
+    note = mod.PeriodNote(
+        stem="Weekly Newsletter Jan. 03, 2027",
+        start=MAP_START,
+        end=MAP_END,
+        kind=mod.KIND_NEWSLETTER,
+        filename="Weekly Newsletter Jan. 03, 2027.md",
+    )
+    empty = mod.apply_newsletter_update("", _index(), note)
+    assert empty == APPROVED_NEWSLETTER
+    prose = "This week I shipped the newsletter parser.\n\nMore notes.\n"
+    updated = mod.apply_newsletter_update(prose, _index(), note)
+    loaded = yaml.safe_load(updated.split("---\n", 2)[1])
+    assert loaded["Week Start Date"] == MAP_START
+    _fm, body = mod.extract_frontmatter(updated)
+    assert body == prose
+    assert "This week I shipped the newsletter parser." in body
+
+
+def test_newsletter_updater_preserves_extra_yaml_keys_and_body():
+    existing = """\
+---
+Status: draft
+Custom Tag:
+  - "[[Keep Me]]"
+---
+
+## Draft
+keep this
+"""
+    note = mod.PeriodNote(
+        stem="Weekly Newsletter Jan. 03, 2027",
+        start=MAP_START,
+        end=MAP_END,
+        kind=mod.KIND_NEWSLETTER,
+    )
+    updated = mod.apply_newsletter_update(existing, _index(), note)
+    loaded = yaml.safe_load(updated.split("---\n", 2)[1])
+    assert loaded["Week End Date"] == MAP_END
+    assert loaded["Status"] == "draft"
+    assert loaded["Custom Tag"] == ["[[Keep Me]]"]
+    assert mod.yaml_key_order(updated)[: len(mod.NEWSLETTER_KEYS)] == list(
+        mod.NEWSLETTER_KEYS
+    )
+    assert "## Draft" in updated
+    assert "keep this" in updated
+
+
 def test_weekly_map_always_straddles_two_wed_tue_cycles_and_reviews():
     props = mod.build_weekly_map_properties(MAP_START, MAP_END, _index())
     assert props["_Cycles"] == [
@@ -263,6 +462,12 @@ def test_graceful_degradation_on_empty_optional_folders():
     assert wm["_Weekly Health Reviews"] == []
     assert wm["_Long-Cycle"] == []
     assert wm["Previous Weekly Map"] == ["[[Weekly Map 2026-12-27]]"]
+    nl = mod.build_newsletter_properties(MAP_START, MAP_END, empty)
+    assert nl["_Cycles"] == []
+    assert nl["_Weekly Health Reviews"] == []
+    assert nl["_Long-Cycle"] == []
+    assert nl["Previous Newsletter"] == ["[[Weekly Newsletter Dec. 27, 2026]]"]
+    assert nl["Weekly Map"] == "[[Weekly Map 2027-01-03]]"
     lc = mod.build_long_cycle_properties(
         LONG_START, LONG_END, empty, kind=mod.KIND_SIX_WEEK, number=18
     )
@@ -403,6 +608,7 @@ def test_load_vault_index_missing_optional_folders_is_empty():
     assert index.health_reviews == []
     assert index.weekly_maps == []
     assert index.long_cycles == []
+    assert index.newsletters == []
 
 
 def _folder(name: str, path_display: str):
@@ -433,6 +639,7 @@ def test_load_vault_index_uses_path_display_stems():
     cycles = f"{vault}/04_Cycles"
     health = f"{weekly}/_Weekly-Health-Review"
     maps = f"{weekly}/_Weekly-Maps"
+    newsletters = f"{weekly}/_Newsletters"
     weekly_cycles = f"{cycles}/_Weekly-Cycles"
     long_cycles = f"{cycles}/_6-Week-Cycles"
     listings = {
@@ -440,6 +647,7 @@ def test_load_vault_index_uses_path_display_stems():
         weekly: [
             _folder("_Weekly-Health-Review", health),
             _folder("_Weekly-Maps", maps),
+            _folder("_Newsletters", newsletters),
         ],
         cycles: [
             _folder("_Weekly-Cycles", weekly_cycles),
@@ -452,6 +660,20 @@ def test_load_vault_index_uses_path_display_stems():
             )
         ],
         maps: [_file("Weekly Map 2027-01-03.md", f"{maps}/Weekly Map 2027-01-03.md")],
+        newsletters: [
+            _file(
+                "Weekly Newsletter Feb 11, 2024.md",
+                f"{newsletters}/Weekly Newsletter Feb 11, 2024.md",
+            ),
+            _file(
+                "Interchapter 12.md",
+                f"{newsletters}/Interchapter 12.md",
+            ),
+            _file(
+                "Weekly Business Newsletter Jan. 03, 2027.md",
+                f"{newsletters}/Weekly Business Newsletter Jan. 03, 2027.md",
+            ),
+        ],
         weekly_cycles: [
             _file(
                 "Cycle 160 (Dec. 30 - Jan. 05, 2027).md",
@@ -485,6 +707,12 @@ def test_load_vault_index_uses_path_display_stems():
     )
     assert index.weekly_maps[0].end == date(2027, 1, 3)
     assert index.long_cycles[0].kind == mod.KIND_SIX_WEEK
+    assert len(index.newsletters) == 1
+    assert index.newsletters[0].stem == "Weekly Newsletter Feb 11, 2024"
+    assert index.newsletters[0].end == date(2024, 2, 11)
+    assert index.newsletters[0].path_display.endswith(
+        "Weekly Newsletter Feb 11, 2024.md"
+    )
 
 
 def test_sort_keys_false_is_used_and_wikilinks_are_double_quoted():

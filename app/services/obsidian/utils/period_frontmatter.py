@@ -1,9 +1,10 @@
 """YAML frontmatter + deterministic vault links for period notes.
 
-Covers Weekly Health Reviews (Wed–Tue), Weekly Maps (Mon–Sun), and
-Long-Cycles (6-Week Cycle / 2-Week Cooling Period). Creation scripts
-and the rev-safe updater share these builders so pre-creation wikilinks
-stay deterministic: prefer on-disk ``path_display`` stems, otherwise
+Covers Weekly Health Reviews (Wed–Tue), Weekly Maps (Mon–Sun),
+Weekly Newsletters (Mon–Sun, named by Sunday), and Long-Cycles
+(6-Week Cycle / 2-Week Cooling Period). Creation scripts and the
+rev-safe updater share these builders so pre-creation wikilinks stay
+deterministic: prefer on-disk ``path_display`` stems, otherwise
 predict from anchors and date math.
 
 Does not touch weekly cycle *creation* (``create_new_cycle_page``).
@@ -25,6 +26,7 @@ logger = logging.getLogger(__name__)
 KIND_CYCLE = "Cycle"
 KIND_HEALTH_REVIEW = "Weekly Health Review"
 KIND_WEEKLY_MAP = "Weekly Map"
+KIND_NEWSLETTER = "Weekly Newsletter"
 KIND_SIX_WEEK = "6-Week Cycle"
 KIND_COOLING = "2-Week Cooling Period"
 
@@ -63,6 +65,19 @@ LONG_CYCLE_KEYS = (
     "_Weekly Health Reviews",
 )
 
+NEWSLETTER_KEYS = (
+    "Week Start Date",
+    "Week End Date",
+    "Previous Newsletter",
+    "Next Newsletter",
+    "Week",
+    "Weekly Map",
+    "_Cycles",
+    "_Long-Cycle",
+    "_Weekly Health Reviews",
+    "Journals",
+)
+
 _WEEKLY_RANGE_RE = re.compile(
     r"^(Cycle|Weekly Health Review) (\d+) \("
     r"([A-Za-z]{3})\. (\d{1,2}) - ([A-Za-z]{3})\. (\d{1,2}), (\d{4})\)"
@@ -77,6 +92,18 @@ _LONG_CYCLE_RE = re.compile(
     r"^(6-Week Cycle|2-Week Cooling Period) (\d+) \("
     r"(\d{4}\.\d{2}\.\d{2}) - (\d{4}\.\d{2}\.\d{2})\)"
     r"(?:\.md)?$",
+    re.IGNORECASE,
+)
+_NEWSLETTER_PREFIX_RE = re.compile(r"^weekly\s*newsletter", re.IGNORECASE)
+_NEWSLETTER_DATE_RE = re.compile(
+    r"^Weekly\s*Newsletter[- ]*"
+    r"([A-Za-z]{3,9})\.?\s+"
+    r"(\d{1,2})[,.]?\s+"
+    r"(\d{4})$",
+    re.IGNORECASE,
+)
+_NEWSLETTER_IGNORE_RE = re.compile(
+    r"^(interchapter|weekly\s+business)\b|business\s+(newsletter|review)",
     re.IGNORECASE,
 )
 _LEGACY_DATE_LINE_RE = re.compile(
@@ -126,6 +153,7 @@ class VaultPeriodIndex:
     health_reviews: list[PeriodNote] = field(default_factory=list)
     weekly_maps: list[PeriodNote] = field(default_factory=list)
     long_cycles: list[PeriodNote] = field(default_factory=list)
+    newsletters: list[PeriodNote] = field(default_factory=list)
 
 
 # ===== Date helpers =====
@@ -198,6 +226,15 @@ def weekly_map_stem(sunday: date) -> str:
     return f"Weekly Map {sunday.isoformat()}"
 
 
+def newsletter_stem(sunday: date) -> str:
+    """Standard newsletter filename stem (``Weekly Newsletter Jan. 03, 2027``)."""
+    return f"Weekly Newsletter {sunday.strftime('%b. %d, %Y')}"
+
+
+def week_ending_stem(sunday: date) -> str:
+    return f"Week-Ending-{sunday.isoformat()}"
+
+
 def long_cycle_stem(kind: str, number: int, start: date, end: date) -> str:
     return f"{kind} {number} {format_long_cycle_range(start, end)}"
 
@@ -253,8 +290,69 @@ def _parse_month_day(month_abbr: str, day: str, year: int) -> date:
     return datetime.strptime(f"{month_abbr[:3].title()} {int(day)} {year}", "%b %d %Y").date()
 
 
+def _parse_month_token(token: str) -> int | None:
+    cleaned = token.strip().rstrip(".")
+    if not cleaned:
+        return None
+    titled = cleaned.title()
+    for fmt in ("%b", "%B"):
+        try:
+            return datetime.strptime(titled, fmt).month
+        except ValueError:
+            continue
+    return None
+
+
+def _parse_newsletter_calendar_date(month_s: str, day_s: str, year_s: str) -> date | None:
+    month = _parse_month_token(month_s)
+    if month is None:
+        return None
+    try:
+        return date(int(year_s), month, int(day_s))
+    except ValueError:
+        return None
+
+
+def parse_newsletter_filename(name: str) -> PeriodNote | None:
+    """Parse a Weekly Newsletter filename.
+
+    Accepts legacy punctuation (missing period after the month, hyphen after
+    Newsletter, missing comma, period after the day, no space after Newsletter).
+    Skips Interchapter / Weekly Business files and names whose date cannot be
+    parsed as a real Sunday — never guesses the week.
+    """
+    stem = filename_stem(name).strip()
+    if _NEWSLETTER_IGNORE_RE.search(stem):
+        return None
+    if not _NEWSLETTER_PREFIX_RE.match(stem):
+        return None
+    match = _NEWSLETTER_DATE_RE.match(stem)
+    if not match:
+        logger.info("Skipping newsletter-like file with unparseable date: %s", name)
+        return None
+    parsed_date = _parse_newsletter_calendar_date(*match.groups())
+    if parsed_date is None:
+        logger.info("Skipping newsletter-like file with unparseable date: %s", name)
+        return None
+    if parsed_date.weekday() != 6:
+        logger.info(
+            "Skipping newsletter file whose date is not a Sunday: %s (%s)",
+            name,
+            parsed_date.isoformat(),
+        )
+        return None
+    monday = parsed_date - timedelta(days=6)
+    return PeriodNote(
+        stem=stem,
+        start=monday,
+        end=parsed_date,
+        kind=KIND_NEWSLETTER,
+        filename=name,
+    )
+
+
 def parse_period_filename(name: str) -> PeriodNote | None:
-    """Parse a Cycle / Health Review / Weekly Map / Long-Cycle filename."""
+    """Parse a Cycle / Health Review / Weekly Map / Newsletter / Long-Cycle filename."""
     stem = filename_stem(name)
     weekly = _WEEKLY_RANGE_RE.match(stem)
     if weekly:
@@ -301,7 +399,8 @@ def parse_period_filename(name: str) -> PeriodNote | None:
             kind=kind,
             filename=name,
         )
-    return None
+
+    return parse_newsletter_filename(name)
 
 
 def notes_from_filenames(names: Iterable[str]) -> list[PeriodNote]:
@@ -379,6 +478,15 @@ def predict_weekly_map_stem(notes: Iterable[PeriodNote], sunday: date) -> str:
     if existing is not None:
         return existing.stem
     return weekly_map_stem(sunday)
+
+
+def predict_newsletter_stem(notes: Iterable[PeriodNote], sunday: date) -> str:
+    """Prefer an on-disk newsletter for ``sunday``, else the standard stem."""
+    monday = sunday - timedelta(days=6)
+    existing = find_by_range(notes, monday, sunday)
+    if existing is not None:
+        return existing.stem
+    return newsletter_stem(sunday)
 
 
 def overlapping_cycle_stems(
@@ -588,6 +696,15 @@ def adjacent_weekly_map_stem(
     return predict_weekly_map_stem(index.weekly_maps, sunday + timedelta(days=delta))
 
 
+def adjacent_newsletter_stem(
+    sunday: date,
+    direction: str,
+    index: VaultPeriodIndex,
+) -> str:
+    delta = -7 if direction == "prev" else 7
+    return predict_newsletter_stem(index.newsletters, sunday + timedelta(days=delta))
+
+
 # ===== YAML dump / extract / merge =====
 
 def dump_frontmatter(metadata: dict) -> str:
@@ -762,6 +879,31 @@ def build_long_cycle_properties(
     }
 
 
+def build_newsletter_properties(
+    start: date,
+    end: date,
+    index: VaultPeriodIndex,
+) -> dict:
+    """Mon–Sun newsletter properties. ``Weekly Map`` is a scalar wikilink."""
+    previous = adjacent_newsletter_stem(end, "prev", index)
+    nxt = adjacent_newsletter_stem(end, "next", index)
+    weekly_map = predict_weekly_map_stem(index.weekly_maps, end)
+    return {
+        "Week Start Date": start,
+        "Week End Date": end,
+        "Previous Newsletter": wikilink_list([previous]),
+        "Next Newsletter": wikilink_list([nxt]),
+        "Week": wikilink_list([week_ending_stem(end)]),
+        "Weekly Map": wikilink(weekly_map),
+        "_Cycles": wikilink_list(overlapping_cycle_stems(start, end, index)),
+        "_Long-Cycle": wikilink_list(overlapping_long_cycle_stems(start, end, index)),
+        "_Weekly Health Reviews": wikilink_list(
+            overlapping_health_review_stems(start, end, index)
+        ),
+        "Journals": wikilink_list(journal_stems(start, end)),
+    }
+
+
 def build_health_review_note(
     start: date,
     end: date,
@@ -803,6 +945,18 @@ def build_long_cycle_note(
     return render_note(merge_frontmatter(existing, canonical), body)
 
 
+def build_newsletter_note(
+    start: date,
+    end: date,
+    index: VaultPeriodIndex,
+    *,
+    body: str = "",
+    existing: dict | None = None,
+) -> str:
+    canonical = build_newsletter_properties(start, end, index)
+    return render_note(merge_frontmatter(existing, canonical), body)
+
+
 def apply_health_review_update(content: str, index: VaultPeriodIndex, note: PeriodNote) -> str:
     metadata, body = extract_frontmatter(content)
     if metadata is None:
@@ -841,6 +995,19 @@ def apply_long_cycle_update(content: str, index: VaultPeriodIndex, note: PeriodN
         index,
         kind=note.kind,
         number=note.number,
+        body=body,
+        existing=metadata,
+    )
+
+
+def apply_newsletter_update(content: str, index: VaultPeriodIndex, note: PeriodNote) -> str:
+    metadata, body = extract_frontmatter(content)
+    if metadata is None:
+        metadata, body = {}, content
+    return build_newsletter_note(
+        note.start,
+        note.end,
+        index,
         body=body,
         existing=metadata,
     )
@@ -902,6 +1069,39 @@ def _notes_from_folder(dbx: dropbox.Dropbox, folder_path: str | None) -> list[Pe
     return notes
 
 
+def _newsletters_from_folder(dbx: dropbox.Dropbox, folder_path: str | None) -> list[PeriodNote]:
+    """Newsletter notes only. Unparseable / non-Sunday / ignored names are skipped."""
+    if not folder_path:
+        return []
+    notes: list[PeriodNote] = []
+    for entry in list_folder_entries(dbx, folder_path):
+        if not isinstance(entry, dropbox.files.FileMetadata):
+            continue
+        parsed = parse_newsletter_filename(entry.name)
+        if parsed is None:
+            continue
+        path_display = getattr(entry, "path_display", None) or f"{folder_path}/{entry.name}"
+        notes.append(
+            PeriodNote(
+                stem=parsed.stem,
+                start=parsed.start,
+                end=parsed.end,
+                number=parsed.number,
+                kind=parsed.kind,
+                path_display=path_display,
+                filename=entry.name,
+            )
+        )
+    notes.sort(
+        key=lambda note: (
+            note.start,
+            0 if note.stem == newsletter_stem(note.end) else 1,
+            note.stem,
+        )
+    )
+    return notes
+
+
 def load_vault_period_index(dbx: dropbox.Dropbox, vault_path: str) -> VaultPeriodIndex:
     """List period notes. Missing optional folders yield empty collections."""
     weekly_root = find_folder_ending_with(dbx, vault_path, "_Weekly")
@@ -915,6 +1115,9 @@ def load_vault_period_index(dbx: dropbox.Dropbox, vault_path: str) -> VaultPerio
     maps_folder = (
         find_folder_ending_with(dbx, weekly_root, "_Weekly-Maps") if weekly_root else None
     )
+    newsletters_folder = (
+        find_folder_ending_with(dbx, weekly_root, "_Newsletters") if weekly_root else None
+    )
     weekly_cycles_folder = (
         find_folder_ending_with(dbx, cycles_root, "_Weekly-Cycles") if cycles_root else None
     )
@@ -927,6 +1130,7 @@ def load_vault_period_index(dbx: dropbox.Dropbox, vault_path: str) -> VaultPerio
         health_reviews=_notes_from_folder(dbx, health_folder),
         weekly_maps=_notes_from_folder(dbx, maps_folder),
         long_cycles=_notes_from_folder(dbx, long_cycles_folder),
+        newsletters=_newsletters_from_folder(dbx, newsletters_folder),
     )
 
 
